@@ -30,7 +30,7 @@ struct Cli {
     #[arg(long = "quic")]
     use_quic: bool,
 
-    /// Number of parallel streams (default: auto from file size). Use 4 to limit to 5 server ports (8080–8084).
+    /// Number of parallel streams (default: auto — measured bandwidth x RTT decides, and the transfer scales up only when it helps). Use a small N to bound server data ports (N ports after the base port).
     #[arg(long = "streams", value_name = "N")]
     streams: Option<usize>,
 
@@ -189,7 +189,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     fec_repair_packets: 4,
                     #[cfg(feature = "fec")]
                     fec_negotiated: false,
-                    use_tcp_multiplexed: false,
                 };
                 eprintln!("Shift Transfer Server");
                 eprintln!("Port: {}", transfer_config.start_port);
@@ -300,7 +299,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             fec_repair_packets: 4,
             #[cfg(feature = "fec")]
             fec_negotiated: false,
-            use_tcp_multiplexed: false,
         };
 
         let remote_path_str = remote.path.to_string_lossy().to_string();
@@ -456,7 +454,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             fec_repair_packets: 4,
             #[cfg(feature = "fec")]
             fec_negotiated: false,
-            use_tcp_multiplexed: false,
         };
         
         // Sort files by size (largest first) for better parallelism utilization

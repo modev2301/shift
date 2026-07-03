@@ -9,7 +9,7 @@ Shift is a high-performance file transfer system for reliable, efficient data mo
 
 - **Push and pull** — Upload (`shift file host:/path/`) or download (`shift host:/path/file ./`), SCP-style. Pull runs over TCP.
 - **Dual transport** — TCP by default (reliable; warm connections are reused across ranges so a single flow stays at full window). Opt into QUIC with `--quic` for lossy/mobile links. Same protocol on both.
-- **Adaptive streams** — RTT probe caps streams on high-latency (WAN) to avoid stalls; scale-up and requeue on low RTT. No manual `--streams` needed for typical use.
+- **Network-driven parallelism** — the stream count starts at the link's measured bandwidth-delay product (1 stream on a saturated path) and grows only while extra streams raise real throughput. Each stream is one warm, reused connection — no per-chunk reconnects. No manual `--streams` needed.
 - **Parallel connections** — Multiple streams per transfer; finer range granularity (max_streams×4) for load balance and resume.
 - **End-to-end integrity** — BLAKE3 of bytes sent; server verifies and replies HASH_OK or HASH_MISMATCH (client keeps checkpoint on mismatch).
 - **Resume with per-range verification** — SQLite checkpoint (WAL) stores completed ranges and per-range BLAKE3; server re-verifies before accepting data.
@@ -59,7 +59,7 @@ Binary: `target/release/shift`. TCP and QUIC are both built-in.
 When the destination ends with `/` (or is an existing directory) the remote file
 name is used; otherwise the destination is the exact target path.
 
-**TCP server ports:** The server listens on the base port (e.g. 8080) for metadata and on **base_port+1, base_port+2, …** for data streams. Open that range in your firewall (e.g. **8080–8096** for 16 streams). If you can only open a few ports, use **`--streams 4`** so only 5 ports (8080–8084) are needed:
+**TCP server ports:** The server listens on the base port (e.g. 8080) for metadata and on **base_port+1, base_port+2, …** for data streams. Each stream holds one warm connection for the whole transfer, and the stream count is network-driven (often just 1–2 on a saturated link), so only a few ports are actually used. To put a hard bound on it, pass **`--streams N`** (N data ports after the base port):
 
 ```bash
 ./target/release/shift --tcp --streams 4 ./file.bin user@host:8080:/
@@ -101,7 +101,7 @@ name is used; otherwise the destination is the exact target path.
 | `--json` | Print per-file report as JSON (for scripting/benchmarks). |
 | `--tcp` | Force TCP (the default; explicit for scripts). |
 | `--quic` | Use QUIC instead of TCP (lossy/mobile links). |
-| `--streams N` | Use N parallel streams (default: auto). Use 4 when only 5 server ports (8080–8084) are open. |
+| `--streams N` | Use exactly N parallel streams (default: auto from measured bandwidth × RTT, scaling only when it helps). Also bounds server data ports to N after the base port. |
 | `--tls` | Use mutual TLS for TCP (requires `--features tls` and cert dir). |
 | `-r`, `--recursive` | Recursive directory transfer. |
 

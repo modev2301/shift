@@ -70,7 +70,6 @@ fn transfer_config(port: u16) -> TransferConfig {
         fec_repair_packets: 4,
         #[cfg(feature = "fec")]
         fec_negotiated: false,
-        use_tcp_multiplexed: false,
     }
 }
 
@@ -456,6 +455,74 @@ async fn test_loopback_tcp_update_skip_unchanged() {
     assert_eq!(sent2, 0, "skipped transfer should return 0 bytes");
     assert!(matches!(report.status, shift::TransferStatus::Skipped { .. }));
     assert_eq!(report.bytes_checked, size);
+
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+/// In-process: directory manifest round-trip. First manifest says the server needs every file
+/// (need = all true); after transferring them, a second manifest says it has them (need = all
+/// false). Guards the capability negotiation of the manifest feature bit — this path was silently
+/// dead when `negotiate` zeroed the reserved feature bytes.
+#[tokio::test]
+async fn test_loopback_manifest_skip() {
+    use shift::tcp_transfer::send_manifest_over_transport;
+
+    let _serial = serial_guard();
+    let out_dir = tempdir().expect("temp dir");
+    let out_path = out_dir.path().to_path_buf();
+    let src_dir = tempdir().expect("temp dir for src");
+    let names = ["manifest_a.bin", "manifest_b.bin"];
+    let size = 8 * 1024u64;
+    let mut entries: Vec<(String, u64, [u8; 32])> = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let path = src_dir.path().join(name);
+        let content: Vec<u8> = (0..size as usize).map(|b| ((b + i) % 241) as u8).collect();
+        std::fs::write(&path, &content).expect("write src");
+        entries.push((name.to_string(), size, hash_file(&path, size).expect("hash")));
+    }
+
+    let (port_tx, port_rx) = tokio::sync::oneshot::channel();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = TcpServer::new(0, out_path.clone(), transfer_config(0));
+    let server_handle = tokio::spawn(async move {
+        tokio::select! {
+            _ = server.run_forever(Some(port_tx)) => {}
+            _ = shutdown_rx => {}
+        }
+    });
+    let port = port_rx.await.expect("server port");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let config = transfer_config(port);
+    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().expect("addr");
+    let transport = create_transport(&config, false).await;
+
+    let need = send_manifest_over_transport(transport.as_ref(), addr, &config, &entries)
+        .await
+        .expect("manifest exchange")
+        .expect("manifest must be negotiated (both sides support it)");
+    assert_eq!(need, vec![true, true], "server should need both new files");
+
+    for name in &names {
+        let sent = send_file_over_transport(
+            transport.as_ref(),
+            &src_dir.path().join(name),
+            addr,
+            config.clone(),
+            None,
+            false,
+            None,
+        )
+        .await
+        .expect("transfer");
+        assert_eq!(sent, size);
+    }
+
+    let need = send_manifest_over_transport(transport.as_ref(), addr, &config, &entries)
+        .await
+        .expect("second manifest exchange")
+        .expect("manifest negotiated");
+    assert_eq!(need, vec![false, false], "server should already have both files");
 
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;

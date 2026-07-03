@@ -531,93 +531,6 @@ impl TcpServer {
         let mut total_received = 0u64;
         let mut data_error: Option<TransferError> = None;
 
-        if config.use_tcp_multiplexed {
-            // One data connection: client sends frames [range_id u32][start u64][len u64][data].
-            tracing::debug!(num_ranges, "server multiplexed: one data connection");
-            let (write_tx, write_rx) = std::sync::mpsc::sync_channel::<(u64, Vec<u8>)>(num_ranges);
-            let output_path_mult = output_dir.join(&filename);
-            let writer_handle = std::thread::spawn(move || -> Result<u64, TransferError> {
-                use std::io::{Seek, SeekFrom, Write};
-                let mut f = std::fs::File::create(&output_path_mult)?;
-                f.set_len(file_size)?;
-                let mut total = 0u64;
-                for (start, data) in write_rx {
-                    f.seek(SeekFrom::Start(start))?;
-                    f.write_all(&data)?;
-                    total += data.len() as u64;
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::io::AsRawFd;
-                    let fd = f.as_raw_fd();
-                    unsafe { libc::fsync(fd); }
-                }
-                #[cfg(not(unix))]
-                {
-                    f.sync_all()?;
-                }
-                Ok(total)
-            });
-
-            stream.write_all(&[msg::READY]).await
-                .map_err(|e| TransferError::NetworkError(format!("Failed to send READY (multiplexed): {}", e)))?;
-
-            let data_port = base_port + 1;
-            let socket = Socket::new(Domain::IPV4, Type::STREAM, None)
-                .map_err(|e| TransferError::NetworkError(format!("Failed to create socket: {}", e)))?;
-            configure_tcp_socket(&socket, config.socket_send_buffer_size, config.socket_recv_buffer_size)?;
-            socket.set_reuse_address(true)
-                .map_err(|e| TransferError::NetworkError(format!("Failed to set SO_REUSEADDR: {}", e)))?;
-            let addr: SocketAddr = format!("0.0.0.0:{}", data_port).parse()
-                .map_err(|e| TransferError::NetworkError(format!("Invalid address: {}", e)))?;
-            socket.bind(&addr.into())
-                .map_err(|e| TransferError::NetworkError(format!("Failed to bind: {}", e)))?;
-            socket.listen(1)
-                .map_err(|e| TransferError::NetworkError(format!("Failed to listen: {}", e)))?;
-            socket.set_nonblocking(true)
-                .map_err(|e| TransferError::NetworkError(format!("Failed to set nonblocking: {}", e)))?;
-            let std_listener = std::net::TcpListener::from(socket);
-            let listener = TcpListener::from_std(std_listener)
-                .map_err(|e| TransferError::NetworkError(format!("Tokio listener: {}", e)))?;
-            let (data_stream, _) = listener.accept().await
-                .map_err(|e| TransferError::NetworkError(format!("Accept (multiplexed): {}", e)))?;
-
-            #[cfg(feature = "tls")]
-            let data_stream = {
-                if let Some(acceptor) = tls_acceptor {
-                    let tls_stream = acceptor.accept(data_stream).await
-                        .map_err(|e| TransferError::NetworkError(format!("TLS accept data: {}", e)))?;
-                    MetaStream::Tls(tls_stream)
-                } else {
-                    MetaStream::Plain(data_stream)
-                }
-            };
-
-            let mut data_reader = data_stream;
-            for _ in 0..num_ranges {
-                let mut rid_buf = [0u8; 4];
-                data_reader.read_exact(&mut rid_buf).await
-                    .map_err(|e| TransferError::NetworkError(format!("Read range_id: {}", e)))?;
-                let mut start_buf = [0u8; 8];
-                data_reader.read_exact(&mut start_buf).await
-                    .map_err(|e| TransferError::NetworkError(format!("Read start: {}", e)))?;
-                let mut len_buf = [0u8; 8];
-                data_reader.read_exact(&mut len_buf).await
-                    .map_err(|e| TransferError::NetworkError(format!("Read len: {}", e)))?;
-                let start = u64::from_le_bytes(start_buf);
-                let len = u64::from_le_bytes(len_buf) as usize;
-                let mut buf = vec![0u8; len];
-                data_reader.read_exact(&mut buf).await
-                    .map_err(|e| TransferError::NetworkError(format!("Read data: {}", e)))?;
-                write_tx.send((start, buf))
-                    .map_err(|e| TransferError::NetworkError(format!("Writer channel: {}", e)))?;
-            }
-            drop(write_tx);
-            total_received = writer_handle.join()
-                .map_err(|_| TransferError::NetworkError("Writer thread panicked".to_string()))??;
-
-            // Fall through to range verify read and hash exchange.
-        } else {
         tracing::debug!(
             num_connections_expected = ranges.len(),
             "server waiting for data connections"
@@ -761,23 +674,20 @@ impl TcpServer {
                 }
             }
         }
-        } // end else (non-multiplexed)
 
-        if !config.use_tcp_multiplexed {
-            #[cfg(unix)]
-            {
-                use std::os::unix::io::AsRawFd;
-                use libc;
-                let fd = file.as_raw_fd();
-                unsafe {
-                    libc::fsync(fd);
-                }
+        // All ranges written: flush the file to disk once before verifying its hash.
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let fd = file.as_raw_fd();
+            unsafe {
+                libc::fsync(fd);
             }
-            #[cfg(not(unix))]
-            {
-                let file_mut = std::fs::File::try_clone(&*file)?;
-                file_mut.sync_all()?;
-            }
+        }
+        #[cfg(not(unix))]
+        {
+            let file_mut = std::fs::File::try_clone(&*file)?;
+            file_mut.sync_all()?;
         }
 
         let mut hash_type_buf = [0u8; 1];

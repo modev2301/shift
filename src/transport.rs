@@ -88,17 +88,6 @@ pub trait Transport: Send + Sync {
         num_streams: usize,
         max_streams: usize,
     ) -> Result<(TransferMetaChannels, Arc<dyn StreamOpener>), TransferError>;
-
-    /// Deprecated: use StreamOpener from connect_for_transfer instead. Kept for compatibility.
-    async fn open_data_connections(
-        &self,
-        _addr: SocketAddr,
-        _num: usize,
-    ) -> Result<Vec<Box<dyn Stream>>, TransferError> {
-        Err(TransferError::ProtocolError(
-            "open_data_connections not supported; use StreamOpener from connect_for_transfer".to_string(),
-        ))
-    }
 }
 
 // -----------------------------------------------------------------------------
@@ -599,47 +588,9 @@ impl Transport for TcpTransport {
         };
         Ok((meta, Arc::new(opener)))
     }
-
-    async fn open_data_connections(
-        &self,
-        addr: SocketAddr,
-        num: usize,
-    ) -> Result<Vec<Box<dyn Stream>>, TransferError> {
-        let base_port = addr.port();
-        let ip = addr.ip();
-        let send_buf = self.config.socket_send_buffer_size;
-        let recv_buf = self.config.socket_recv_buffer_size;
-        let streams: Vec<TokioTcpStream> = tokio::task::spawn_blocking(move || {
-            let mut out = Vec::with_capacity(num);
-            for i in 0..num {
-                let data_addr = SocketAddr::new(ip, base_port + 1 + i as u16);
-                let socket = Socket::new(Domain::IPV4, Type::STREAM, None)
-                    .map_err(|e| TransferError::NetworkError(format!("Socket: {}", e)))?;
-                configure_tcp_socket(&socket, send_buf, recv_buf)?;
-                socket
-                    .connect(&data_addr.into())
-                    .map_err(|e| TransferError::NetworkError(format!("Connect: {}", e)))?;
-                socket
-                    .set_nonblocking(true)
-                    .map_err(|e| TransferError::NetworkError(format!("Nonblocking: {}", e)))?;
-                let std_stream = std::net::TcpStream::from(socket);
-                let stream = TokioTcpStream::from_std(std_stream)
-                    .map_err(|e| TransferError::NetworkError(format!("Tokio stream: {}", e)))?;
-                out.push(stream);
-            }
-            Ok::<_, TransferError>(out)
-        })
-        .await
-        .map_err(|e| TransferError::NetworkError(format!("TCP connect task panicked: {:?}", e)))??;
-        let data_streams = streams
-            .into_iter()
-            .map(|s| Box::new(TcpStreamImpl::new(s)) as Box<dyn Stream>)
-            .collect();
-        Ok(data_streams)
-    }
 }
 
-/// Create a transport: QUIC or TCP.
+
 /// Choose the transport. TCP is the default: it is reliable and, with warm reused connections, fast
 /// (a single TCP stream typically saturates a path, and extra short flows only add overhead). QUIC
 /// is used only when `prefer_quic` is set (CLI `--quic`) and a QUIC endpoint can be created — useful

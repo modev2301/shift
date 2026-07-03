@@ -46,7 +46,9 @@ pub mod msg {
     pub const MANIFEST: u8 = 0x0F;
     /// Server -> Client: which files to send. Wire: 0x10 (1) + num_files bytes (0 = need, 1 = have).
     pub const MANIFEST_ACK: u8 = 0x10;
-    /// Client -> Server: start one file in directory session. Wire: 0x11 (1) + filename_len (8 LE) + filename + size (8 LE) + num_streams (8 LE).
+    /// Reserved: 0x11 was assigned to a per-file "directory session" message that never shipped.
+    /// Kept so the number is not reused for a new message type.
+    #[allow(dead_code)]
     pub const FILE_START: u8 = 0x11;
     /// Client -> Server: pull (download) request. Wire: 0x12 (1) + path_len (8 LE) + path (UTF-8) + num_streams (8 LE).
     /// Sent in place of metadata after the capability handshake; server responds PULL_OK or PULL_NOT_FOUND.
@@ -136,6 +138,7 @@ impl Capabilities {
     }
 
     /// Intersection: max_streams = ceiling (min of both). initial_streams = min of both proposals, capped by max_streams (so either side can request fewer than the ceiling).
+    /// `reserved` carries extension feature bits (e.g. manifest); a bit survives only if both sides set it.
     pub fn negotiate(client: Capabilities, server: Capabilities) -> Capabilities {
         let flags = client.flags & server.flags;
         let max_streams = client.max_streams.min(server.max_streams);
@@ -143,6 +146,10 @@ impl Capabilities {
             .min(server.initial_streams)
             .min(max_streams)
             .max(1);
+        let mut reserved = [0u8; 4];
+        for (i, byte) in reserved.iter_mut().enumerate() {
+            *byte = client.reserved[i] & server.reserved[i];
+        }
         Capabilities {
             version: client.version.min(server.version),
             flags,
@@ -150,7 +157,7 @@ impl Capabilities {
             initial_streams,
             max_buffer: client.max_buffer.min(server.max_buffer),
             platform: server.platform,
-            reserved: [0; 4],
+            reserved,
         }
     }
 }
@@ -185,7 +192,6 @@ pub fn capabilities_from_config(config: &TransferConfig) -> Capabilities {
     let initial_streams = (config.num_streams as u16).min(max_streams).max(1);
     let mut reserved = [0u8; 4];
     reserved[0] = 1; // bit 0: manifest (directory transfer) supported
-    reserved[1] = 1; // bit 0: TCP multiplexed (one data connection)
     Capabilities {
         version: 1,
         flags,
@@ -200,11 +206,6 @@ pub fn capabilities_from_config(config: &TransferConfig) -> Capabilities {
 /// True when both sides advertised manifest support (reserved[0] bit 0).
 pub fn manifest_supported(cap: &Capabilities) -> bool {
     cap.reserved[0] & 1 != 0
-}
-
-/// True when both sides support TCP multiplexed data (one connection; reserved[1] bit 0).
-pub fn tcp_multiplexed_supported(cap: &Capabilities) -> bool {
-    cap.reserved[1] & 1 != 0
 }
 
 /// Apply negotiated capabilities to config. num_streams = initial (starting count), max_streams = ceiling.
@@ -225,7 +226,6 @@ pub fn apply_capabilities_to_config(config: &TransferConfig, cap: Capabilities) 
         c.enable_fec = fec_supported && config.enable_fec;
         c.fec_negotiated = fec_supported;
     }
-    c.use_tcp_multiplexed = tcp_multiplexed_supported(&cap);
     c
 }
 
@@ -265,8 +265,6 @@ pub struct TransferConfig {
     /// True when both sides negotiated FEC (receiver can decode 0x02). Used for auto-trigger.
     #[cfg(feature = "fec")]
     pub fec_negotiated: bool,
-    /// True when both sides use TCP multiplexed data (one data connection; fewer ports for enterprise).
-    pub use_tcp_multiplexed: bool,
     /// True when user set stream count explicitly (--streams or config parallel_streams). BDP/auto must not override.
     pub streams_explicit: bool,
 }
@@ -290,7 +288,6 @@ impl Default for TransferConfig {
             fec_repair_packets: 4,
             #[cfg(feature = "fec")]
             fec_negotiated: false,
-            use_tcp_multiplexed: false,
             streams_explicit: false,
         }
     }

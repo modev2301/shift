@@ -1,4 +1,3 @@
-use crate::config::DEFAULT_PARALLEL_STREAMS;
 
 /// Format bytes as human-readable string
 pub fn format_bytes(bytes: u64) -> String {
@@ -207,17 +206,6 @@ pub fn calculate_optimal_buffer_size(file_size: u64, num_streams: usize) -> usiz
     mb_aligned.clamp(1024 * 1024, 32 * 1024 * 1024)
 }
 
-/// Calculate optimal number of parallel streams (legacy function for compatibility).
-#[deprecated(note = "Use calculate_optimal_parallel_streams instead")]
-pub fn calculate_parallel_streams(file_size: u64, network_bandwidth_mbps: f64) -> usize {
-    let optimal_streams = (network_bandwidth_mbps / 100.0).ceil() as usize;
-    let size_based_streams = (file_size / (100 * 1024 * 1024)).max(1) as usize;
-
-    std::cmp::min(
-        std::cmp::max(optimal_streams, size_based_streams),
-        DEFAULT_PARALLEL_STREAMS,
-    )
-}
 
 #[cfg(test)]
 mod tests {

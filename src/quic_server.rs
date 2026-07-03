@@ -6,7 +6,6 @@ use crate::base::{
     apply_capabilities_to_config, capabilities_from_config, Capabilities, CAPABILITIES_WIRE_LEN,
 };
 use crate::error::TransferError;
-use crate::base::FileRange;
 use crate::integrity::{hash_file, hash_file_range_path, BLAKE3_LEN};
 use crate::quinn_transport::QuicTransport;
 use crate::server_cache;
@@ -19,7 +18,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::sync::mpsc as std_mpsc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
 use tracing::error;
 
 /// QUIC server: one UDP port, one connection per transfer with meta + N data streams.
@@ -288,7 +286,6 @@ impl QuicServer {
         // Same as TCP: num_streams from metadata (negotiated max_streams); both sides use transfer_num_ranges(num_streams).
         let num_ranges = crate::base::transfer_num_ranges(num_streams);
         let ranges = crate::base::split_file_ranges(file_size, num_ranges);
-        let (range_hash_tx, mut range_hash_rx) = mpsc::channel::<(FileRange, [u8; BLAKE3_LEN])>(64);
 
         meta_stream.write_all(&[msg::READY]).await
             .map_err(|e| TransferError::NetworkError(format!("Failed to send READY: {}", e)))?;
@@ -335,18 +332,9 @@ impl QuicServer {
         for (thread_id, _range) in ranges.into_iter().enumerate() {
             let file = Arc::clone(&file);
             let config = config.clone();
-            let range_hash_tx = range_hash_tx.clone();
             let stream = conn.accept_stream().await?;
             let handle = tokio::spawn(async move {
-                receive_range_stream(
-                    thread_id,
-                    file,
-                    stream,
-                    config,
-                    None,
-                    Some(range_hash_tx),
-                )
-                .await
+                receive_range_stream(thread_id, file, stream, config, None).await
             });
             data_handles.push(handle);
         }
@@ -397,11 +385,6 @@ impl QuicServer {
         meta_stream.read_exact(&mut expected_hash).await
             .map_err(|e| TransferError::NetworkError(format!("Failed to read file hash: {}", e)))?;
 
-        drop(range_hash_tx);
-        let mut received_ranges: Vec<(FileRange, [u8; BLAKE3_LEN])> = Vec::new();
-        while let Some(rh) = range_hash_rx.recv().await {
-            received_ranges.push(rh);
-        }
         let actual_hash = hash_file(&output_path, file_size)?;
         if actual_hash != expected_hash {
             let _ = meta_stream.write_all(&[msg::HASH_MISMATCH]).await;
