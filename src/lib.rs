@@ -1,4 +1,4 @@
-//! Shift: parallel, resumable, authenticated file transfer over TCP, TLS and QUIC.
+//! Shift: parallel, resumable, authenticated file transfer over TCP and TLS.
 //!
 //! ```no_run
 //! use shift::{Client, ConnectOptions, PushOptions, Server, ServerOptions, TransferOptions};
@@ -12,7 +12,7 @@
 //! let mut client = Client::connect("localhost", port, &connect, TransferOptions::default()).await?;
 //! let report = client.push("data.bin".as_ref(), "backup/data.bin", PushOptions::default()).await?;
 //! println!("{} bytes at {:.0} MiB/s", report.bytes, report.throughput_mib_s);
-//! client.close().await;
+//! client.close();
 //! # Ok(())
 //! # }
 //! ```

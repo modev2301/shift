@@ -1,6 +1,6 @@
 //! Wire format, protocol version 2. See `docs/PROTOCOL.md`.
 //!
-//! A connection to the server's single port (or one QUIC stream) starts with a mutual
+//! A connection to the server's single port starts with a mutual
 //! authentication handshake, then carries frames: `type (u8) | length (u32 LE) | payload`.
 //! Every length is checked against a hard limit before anything is allocated.
 

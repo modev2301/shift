@@ -4,11 +4,11 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org/)
 
-Shift copies files to and from a server over parallel TCP, TLS or QUIC streams. Transfers are
+Shift copies files to and from a server over parallel TCP streams, optionally with TLS. Transfers are
 authenticated, resumable, and verified end to end with BLAKE3. It runs on Linux, macOS and Windows.
 
 - **One port.** Everything, including parallel streams and concurrent transfers, uses a single
-  port number (TCP, and UDP for QUIC).
+  TCP port.
 - **Authenticated.** By a shared token that is never sent over the network, or by mutual TLS.
 - **Resumable.** An interrupted upload or download continues where it stopped, after re-verifying
   the data already there.
@@ -23,8 +23,8 @@ Version 0.2 is not compatible with 0.1; upgrade servers and clients together.
 cargo build --release   # target/release/shift
 ```
 
-On the server, the first start creates `config.toml` with a random `auth_token`. Open port 8080,
-for UDP as well if you want QUIC.
+On the server, the first start creates `config.toml` with a random `auth_token`. Open TCP
+port 8080.
 
 ```bash
 shift server
@@ -80,11 +80,7 @@ shift [OPTIONS] HOST[:PORT]:/PATH DEST          download one file
 | `--pin FINGERPRINT` | Encrypt; accept only this server certificate |
 | `--tls`, `--tls-dir DIR` | Mutual TLS, with certificates from `DIR` (default `$TLS_CERT_DIR` or `./tls-certs`) |
 | `--insecure` | Encrypt without verifying the certificate. For testing |
-| `--tcp` | Use TLS over TCP rather than trying QUIC first. Faster on fast networks |
 | `-c`, `--config FILE` | Configuration file (default `./config.toml`) |
-
-QUIC is used only in the encrypted modes. If UDP is blocked, shift falls back to TLS over TCP with
-the same verification.
 
 ## Configuration
 
@@ -101,16 +97,17 @@ Uploads of random data, median of 3 runs, in MiB/s:
 
 | | Loopback, 1 GiB | Emulated WAN, 64 MiB |
 |---|---:|---:|
-| shift (plaintext) | 1068 | 18 |
-| shift, TLS over TCP | 1033 | 17 |
-| shift, QUIC | 380 | 17 |
-| scp | 495 | 2 |
-| rsync over ssh | 521 | 2 |
-| rclone over sftp | 313 | 2 |
+| shift (plaintext) | 1117 | 18 |
+| shift (TLS) | 1059 | 18 |
+| shift (TLS), without BBR | | 6 |
+| scp | 435 | 2 |
+| rsync over ssh | 448 | 2 |
+| rclone over sftp | 291 | 2 |
 
-The WAN has a 40 ms round trip, 0.1% packet loss and 200 Mbit/s, with TCP CUBIC. With TCP BBR the
-others reach 13-14 MiB/s. [docs/BENCHMARKS.md](docs/BENCHMARKS.md) has the commands, CPU and memory
-use, and caveats.
+The WAN has a 40 ms round trip, 0.1% packet loss and 200 Mbit/s. Much of the difference there is
+congestion control: on Linux, shift asks for TCP BBR where the kernel allows it, while the others use
+the system default, CUBIC here. With BBR they reach 13-14 MiB/s.
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md) has the commands, how to enable BBR, and caveats.
 
 ## Development
 

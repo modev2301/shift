@@ -30,8 +30,8 @@ struct Cli {
     #[arg(long, conflicts_with = "update")]
     force: bool,
 
-    /// Never use QUIC
-    #[arg(long)]
+    /// Has no effect: TCP is the only transport. Accepted for compatibility with 0.1
+    #[arg(long, hide = true)]
     tcp: bool,
 
     /// Number of parallel streams [default: automatic]
@@ -107,7 +107,7 @@ impl TlsArgs {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run the server (TCP and QUIC on the same port)
+    /// Run the server (TCP and TLS on the same port)
     Server {
         /// Accept the public default token. For local development only
         #[arg(long)]
@@ -172,8 +172,7 @@ fn run_server(cli: &Cli, allow_default_token: bool) -> Result<bool, Error> {
     let mutual = opts.tls_dir.is_some();
     tokio::runtime::Runtime::new()?.block_on(async {
         let server = Server::bind(opts)?;
-        let quic = if server.has_quic() { "TCP + QUIC" } else { "TCP" };
-        eprintln!("Listening on {} ({quic}), serving {}", server.local_addr()?, root.display());
+        eprintln!("Listening on {}, serving {}", server.local_addr()?, root.display());
         match server.fingerprint() {
             Some(print) => {
                 eprintln!("Certificate fingerprint, for clients using --pin:\n  {}", to_hex(&print));
@@ -220,7 +219,6 @@ async fn connect(cli: &Cli, config: &Config, remote: &RemotePath) -> Result<Clie
     let connect = ConnectOptions {
         token: Some(config.auth_token()),
         trust,
-        force_tcp: cli.tcp,
         socket_buffers: SocketBuffers { send: c.socket_send_buffer_size, recv: c.socket_recv_buffer_size },
     };
     let opts = TransferOptions {
@@ -240,7 +238,7 @@ async fn pull(cli: &Cli, config: &Config, source: RemotePath, dest: &str) -> Res
     let local = if is_dir { dest_path.join(name) } else { dest_path };
     let mut client = connect(cli, config, &source).await?;
     let result = client.pull(&source.path, &local).await;
-    client.close().await;
+    client.close();
     Ok(report(cli, &source.path, result))
 }
 
@@ -276,7 +274,7 @@ async fn push(cli: &Cli, config: &Config, dest: RemotePath, mut uploads: Vec<Upl
                     file: upload.local.display().to_string(),
                     status: TransferStatus::Skipped,
                     file_size: entry.size,
-                    transport: client.transport_name().await,
+                    transport: client.transport_name(),
                     ..Default::default()
                 };
                 report(cli, "", Ok(skipped));
@@ -294,7 +292,7 @@ async fn push(cli: &Cli, config: &Config, dest: RemotePath, mut uploads: Vec<Upl
         let result = client.push(&upload.local, &upload.remote, opts).await;
         ok &= report(cli, &upload.local.display().to_string(), result);
     }
-    client.close().await;
+    client.close();
     Ok(ok)
 }
 

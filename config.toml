@@ -2,7 +2,7 @@
 
 [server]
 address = "::"                      # "::" accepts IPv4 and IPv6; use "0.0.0.0" for IPv4 only
-port = 8080                         # one port, TCP and UDP
+port = 8080                         # TCP; the only port needed
 output_directory = "./downloads"    # the only directory clients can write to or read from
 max_clients = 100                   # concurrent sessions
 enable_compression = false          # allow LZ4 when clients pull

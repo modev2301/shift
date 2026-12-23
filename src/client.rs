@@ -45,8 +45,8 @@ impl Client {
         Ok(Self { connector, opts, rtt, control: Some(control) })
     }
 
-    pub async fn transport_name(&self) -> &'static str {
-        self.connector.transport_name().await
+    pub fn transport_name(&self) -> &'static str {
+        self.connector.transport_name()
     }
 
     /// Take the control stream. Callers give it back with [`release`](Self::release) only when the
@@ -96,8 +96,7 @@ impl Client {
     }
 
     /// End the session cleanly.
-    pub async fn close(mut self) {
-        self.control = None;
-        self.connector.close().await;
+    pub fn close(self) {
+        drop(self.control);
     }
 }

@@ -19,8 +19,7 @@ public issues.
 - **The token is never transmitted.** Both sides prove knowledge of it with an HMAC over fresh
   nonces, bound to the TLS session if there is one.
 - **No silent downgrade.** If TLS was requested and cannot be set up, both client and server exit
-  with an error. When QUIC is blocked, the client falls back to TLS over TCP with the same
-  verification, never to plaintext. A server running with `--tls` refuses plaintext.
+  with an error, never falling back to plaintext. A server running with `--tls` refuses plaintext.
 - **Paths are confined to the server's directory.** Absolute paths, `..`, NUL bytes, and symlinks
   that lead outside are refused, for reading and writing alike.
 - **Resource use is bounded.** Lengths are checked before allocation, decompression stops at the

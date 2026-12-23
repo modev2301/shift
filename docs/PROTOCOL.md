@@ -5,11 +5,11 @@ authentication.
 
 ## Connections
 
-The server uses one port, for TCP and UDP (QUIC). On TCP it looks at the first byte: a TLS
+The server uses one TCP port. It looks at the first byte: a TLS
 handshake is answered with TLS, anything else is treated as plaintext, which servers running with
 `--tls` refuse.
 
-A *stream* is a TCP connection, a TLS connection, or one bidirectional QUIC stream. All behave
+A *stream* is a TCP connection or a TLS connection. Both behave
 identically from here on. A client opens one **control** stream per session, which carries any
 number of requests in sequence, and **data** streams for large files.
 

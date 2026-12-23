@@ -62,7 +62,7 @@ impl Client {
             file: local.display().to_string(),
             file_size: size,
             rtt_ms: self.rtt.as_secs_f64() * 1000.0,
-            transport: self.transport_name().await,
+            transport: self.transport_name(),
             ..Default::default()
         };
         let (transfer_id, has_partial) = match read_reply(&mut control).await {

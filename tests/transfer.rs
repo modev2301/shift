@@ -9,10 +9,10 @@ const CHECK: PushOptions = PushOptions { skip_unchanged: true, known_hash: None 
 const FORCE: PushOptions = PushOptions { skip_unchanged: false, known_hash: None };
 
 /// Push and pull files of awkward sizes over one connection.
-async fn roundtrip(server: &TestServer, trust: Option<ServerTrust>, force_tcp: bool, compress: bool, name: &str) {
+async fn roundtrip(server: &TestServer, trust: Option<ServerTrust>, compress: bool, name: &str) {
     let opts = TransferOptions { compress, ..Default::default() };
-    let mut c = client(server.port, trust, force_tcp, opts).await.unwrap();
-    assert_eq!(c.transport_name().await, name);
+    let mut c = client(server.port, trust, opts).await.unwrap();
+    assert_eq!(c.transport_name(), name);
     let local = tempfile::tempdir().unwrap();
     // The last sizes span several ranges, so they use parallel data streams.
     for (i, size) in [0, 1, 3, 4, 100_000, 8 * MIB, 8 * MIB + 1, 41 * MIB + 7].into_iter().enumerate() {
@@ -38,26 +38,26 @@ async fn roundtrip(server: &TestServer, trust: Option<ServerTrust>, force_tcp: b
         assert_eq!(listing(local.path()), ["down", "down/dst", "src"], "no working files left");
         assert_eq!(listing(&server.root()), ["up".to_string(), format!("up/{size}")]);
     }
-    c.close().await;
+    c.close();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn roundtrip_plain_tcp() {
-    roundtrip(&TestServer::start(|_| {}), None, true, false, "tcp").await;
+    roundtrip(&TestServer::start(|_| {}), None, false, "tcp").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn roundtrip_compressed_over_tls() {
     let s = TestServer::start(|o| o.compress = true);
     let pin = ServerTrust::Pinned(s.fingerprint.unwrap());
-    roundtrip(&s, Some(pin), true, true, "tcp+tls").await;
+    roundtrip(&s, Some(pin), true, "tcp+tls").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn roundtrip_pinned_quic() {
+async fn roundtrip_pinned_tls() {
     let s = TestServer::start(|_| {});
     let pin = ServerTrust::Pinned(s.fingerprint.unwrap());
-    roundtrip(&s, Some(pin), false, false, "quic").await;
+    roundtrip(&s, Some(pin), false, "tcp+tls").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -69,8 +69,7 @@ async fn roundtrip_mutual_tls_needs_no_token() {
         o.auth_token = String::new();
     });
     let trust = ServerTrust::MutualTls(certs.path().into());
-    roundtrip(&s, Some(trust.clone()), false, false, "quic").await;
-    roundtrip(&s, Some(trust), true, false, "tcp+tls").await;
+    roundtrip(&s, Some(trust), false, "tcp+tls").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -85,7 +84,7 @@ async fn unchanged_files_are_skipped_and_corruption_is_repaired() {
     assert_eq!((r.status, r.bytes), (TransferStatus::Skipped, 0));
     // A different stream count must not affect the comparison.
     let opts = TransferOptions { streams: Some(3), ..Default::default() };
-    let r = client(s.port, None, true, opts).await.unwrap().push(&src, "f", CHECK).await.unwrap();
+    let r = client(s.port, None, opts).await.unwrap().push(&src, "f", CHECK).await.unwrap();
     assert_eq!(r.status, TransferStatus::Skipped);
 
     let mut bad = data.clone();
@@ -132,7 +131,7 @@ async fn concurrent_transfers_do_not_interfere() {
         let (port, root) = (s.port, s.root());
         tasks.spawn(async move {
             let opts = TransferOptions { streams: Some(8), ..Default::default() };
-            let mut c = client(port, None, true, opts).await.unwrap();
+            let mut c = client(port, None, opts).await.unwrap();
             let name = format!("d{i}");
             c.push(&src, &name, FORCE).await.unwrap();
             assert!(std::fs::read(root.join(&name)).unwrap() == data);
@@ -154,7 +153,7 @@ async fn interrupted_push_resumes_from_verified_ranges() {
 
     let proxy = Proxy::start(s.port, 50 * MIB, After::Dead).await;
     let opts = TransferOptions { streams: Some(2), ..Default::default() };
-    let mut c = client(proxy.port, None, true, opts.clone()).await.unwrap();
+    let mut c = client(proxy.port, None, opts.clone()).await.unwrap();
     assert!(c.push(&src, "big.tar", FORCE).await.is_err());
     assert!(!s.root().join("big.tar").exists(), "a partial file must not appear under its final name");
     assert!(local.path().join("big.tar.shift_checkpoint").exists());
@@ -170,7 +169,7 @@ async fn interrupted_push_resumes_from_verified_ranges() {
 
     // The stream count may differ between attempts.
     let opts = TransferOptions { streams: Some(5), ..opts };
-    let mut c = client(s.port, None, true, opts).await.unwrap();
+    let mut c = client(s.port, None, opts).await.unwrap();
     let r = c.push(&src, "big.tar", CHECK).await.unwrap();
     assert!((1..=8).contains(&r.ranges_resumed), "resumed {} of {}", r.ranges_resumed, r.ranges_total);
     assert_eq!(r.bytes, (100 * MIB - r.ranges_resumed * 8 * MIB) as u64);
@@ -215,7 +214,7 @@ async fn lost_data_connections_are_replaced() {
     let src = write(local.path(), "f", &data);
     let proxy = Proxy::start(s.port, 30 * MIB, After::Recover).await;
     let opts = TransferOptions { streams: Some(4), ..Default::default() };
-    let mut c = client(proxy.port, None, true, opts).await.unwrap();
+    let mut c = client(proxy.port, None, opts).await.unwrap();
     let r = c.push(&src, "f", FORCE).await.unwrap();
     assert!(r.stream_failures > 0);
     assert_eq!(r.bytes, data.len() as u64, "re-sent data is not counted twice");
@@ -228,7 +227,7 @@ async fn source_changed_since_checkpoint_is_not_resumed() {
     let local = tempfile::tempdir().unwrap();
     let src = write(local.path(), "f", &noise(50 * MIB, 1));
     let proxy = Proxy::start(s.port, 30 * MIB, After::Dead).await;
-    let mut c = client(proxy.port, None, true, TransferOptions::default()).await.unwrap();
+    let mut c = client(proxy.port, None, TransferOptions::default()).await.unwrap();
     c.push(&src, "f", FORCE).await.unwrap_err();
     std::thread::sleep(std::time::Duration::from_millis(20));
     let new = noise(50 * MIB, 2);
@@ -247,28 +246,15 @@ async fn source_changed_since_checkpoint_is_not_resumed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn falls_back_from_quic_to_tls_over_tcp() {
-    let s = TestServer::start(|_| {});
-    // The proxy forwards only TCP, like a firewall that blocks UDP.
-    let proxy = Proxy::start(s.port, usize::MAX >> 1, After::Dead).await;
-    let pin = ServerTrust::Pinned(s.fingerprint.unwrap());
-    let mut c = client(proxy.port, Some(pin), false, TransferOptions::default()).await.unwrap();
-    assert_eq!(c.transport_name().await, "tcp+tls");
-    let local = tempfile::tempdir().unwrap();
-    c.push(&write(local.path(), "f", b"hi"), "f", CHECK).await.unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn dual_stack() {
     let s = TestServer::start(|o| o.listen = "[::]:0".parse().unwrap());
-    let opts = || connect_options(None, false);
+    let opts = || connect_options(None);
     shift::Client::connect("127.0.0.1", s.port, &opts(), Default::default()).await.unwrap();
     if std::net::TcpListener::bind("[::1]:0").is_ok() {
         shift::Client::connect("::1", s.port, &opts(), Default::default()).await.unwrap();
         let trust = Some(ServerTrust::Pinned(s.fingerprint.unwrap()));
-        let c =
-            shift::Client::connect("::1", s.port, &connect_options(trust, false), Default::default()).await.unwrap();
-        assert_eq!(c.transport_name().await, "quic");
+        let c = shift::Client::connect("::1", s.port, &connect_options(trust), Default::default()).await.unwrap();
+        assert_eq!(c.transport_name(), "tcp+tls");
     }
 }
 
@@ -297,7 +283,7 @@ async fn server_limits_are_enforced() {
     let mut c3 = s.client().await;
     let e = c3.push(&src, "e.bin", CHECK).await.unwrap_err();
     assert!(e.to_string().contains("too many sessions"), "{e}");
-    c2.close().await;
+    c2.close();
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     s.client().await.push(&src, "e.bin", CHECK).await.unwrap();
 }

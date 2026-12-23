@@ -13,13 +13,7 @@ use tokio::net::TcpStream;
 const CHECK: PushOptions = PushOptions { skip_unchanged: true, known_hash: None };
 
 async fn control(s: &TestServer) -> BoxStream {
-    Connector::new("127.0.0.1", s.port, &connect_options(None, true))
-        .await
-        .unwrap()
-        .open(Role::Control)
-        .await
-        .unwrap()
-        .0
+    Connector::new("127.0.0.1", s.port, &connect_options(None)).await.unwrap().open(Role::Control).await.unwrap().0
 }
 
 fn push_msg(path: &str, size: u64) -> Vec<u8> {
@@ -48,18 +42,11 @@ async fn wrong_or_missing_token_is_rejected_for_every_stream_kind() {
     let id = start_push(&mut control(&s).await, "victim", 4).await;
     for token in [None, Some(""), Some("wrong"), Some(DEFAULT_AUTH_TOKEN)] {
         for trust in [None, Some(ServerTrust::Insecure)] {
-            for force_tcp in [true, false] {
-                let opts = ConnectOptions {
-                    token: token.map(String::from),
-                    trust: trust.clone(),
-                    force_tcp,
-                    ..Default::default()
-                };
-                let c = Connector::new("127.0.0.1", s.port, &opts).await.unwrap();
-                for role in [Role::Control, Role::Data(id)] {
-                    let r = c.open(role).await.map(|_| ());
-                    assert!(matches!(r, Err(TransferError::AuthFailed(_))), "{token:?} {role:?}: {r:?}");
-                }
+            let opts = ConnectOptions { token: token.map(String::from), trust: trust.clone(), ..Default::default() };
+            let c = Connector::new("127.0.0.1", s.port, &opts).await.unwrap();
+            for role in [Role::Control, Role::Data(id)] {
+                let r = c.open(role).await.map(|_| ());
+                assert!(matches!(r, Err(TransferError::AuthFailed(_))), "{token:?} {role:?}: {r:?}");
             }
         }
     }
@@ -97,7 +84,7 @@ async fn requests_without_handshake_get_nothing() {
 async fn client_rejects_a_server_that_does_not_know_the_token() {
     let s = TestServer::start(|o| o.auth_token = "some other sufficiently long token".into());
     assert!(matches!(
-        client(s.port, None, true, TransferOptions::default()).await.map(|_| ()),
+        client(s.port, None, TransferOptions::default()).await.map(|_| ()),
         Err(TransferError::AuthFailed(_))
     ));
 }
@@ -227,7 +214,7 @@ async fn decompression_bomb_is_rejected() {
 #[tokio::test(flavor = "multi_thread")]
 async fn wrong_content_is_never_published_and_late_writes_are_refused() {
     let s = TestServer::start(|_| {});
-    let conn = Connector::new("127.0.0.1", s.port, &connect_options(None, true)).await.unwrap();
+    let conn = Connector::new("127.0.0.1", s.port, &connect_options(None)).await.unwrap();
     let mut c = control(&s).await;
     let id = start_push(&mut c, "f", 4).await;
     let (mut d, _) = conn.open(Role::Data(id)).await.unwrap();
@@ -261,13 +248,11 @@ async fn server_certificate_is_verified() {
     let s = TestServer::start(|_| {});
     let certs = tempfile::tempdir().unwrap();
     shift::tls::keygen(certs.path(), &[], false).unwrap();
-    for force_tcp in [true, false] {
-        for bad in [ServerTrust::Pinned([0; 32]), ServerTrust::MutualTls(certs.path().into())] {
-            let r = client(s.port, Some(bad.clone()), force_tcp, TransferOptions::default()).await.map(|_| ());
-            assert!(matches!(r, Err(TransferError::Tls(_))), "{bad:?}: {r:?}");
-        }
-        client(s.port, Some(ServerTrust::Insecure), force_tcp, TransferOptions::default()).await.unwrap();
+    for bad in [ServerTrust::Pinned([0; 32]), ServerTrust::MutualTls(certs.path().into())] {
+        let r = client(s.port, Some(bad.clone()), TransferOptions::default()).await.map(|_| ());
+        assert!(matches!(r, Err(TransferError::Tls(_))), "{bad:?}: {r:?}");
     }
+    client(s.port, Some(ServerTrust::Insecure), TransferOptions::default()).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -280,20 +265,16 @@ async fn mutual_tls_server_accepts_only_its_own_clients() {
     // The token is configured too, to show that it is no way around the certificate.
     let s = TestServer::start(|o| o.tls_dir = Some(good.path().into()));
     let attempts = [None, Some(ServerTrust::Insecure), Some(ServerTrust::MutualTls(other.path().into()))];
-    for force_tcp in [true, false] {
-        for trust in &attempts {
-            let r = client(s.port, trust.clone(), force_tcp, TransferOptions::default()).await;
-            assert!(r.is_err(), "{trust:?} must be refused");
-        }
-        let trust = Some(ServerTrust::MutualTls(good.path().into()));
-        client(s.port, trust, force_tcp, TransferOptions::default()).await.unwrap();
+    for trust in &attempts {
+        let r = client(s.port, trust.clone(), TransferOptions::default()).await;
+        assert!(r.is_err(), "{trust:?} must be refused");
     }
+    let trust = Some(ServerTrust::MutualTls(good.path().into()));
+    client(s.port, trust, TransferOptions::default()).await.unwrap();
     // Right CA, but the certificate is for another host.
     let s = TestServer::start(|o| o.tls_dir = Some(wrong_name.path().into()));
     let trust = Some(ServerTrust::MutualTls(wrong_name.path().into()));
-    for force_tcp in [true, false] {
-        assert!(client(s.port, trust.clone(), force_tcp, TransferOptions::default()).await.is_err());
-    }
+    assert!(client(s.port, trust.clone(), TransferOptions::default()).await.is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -314,7 +295,7 @@ async fn insecure_misconfiguration_refuses_to_start() {
     o.tls_dir = Some(d.path().join("missing"));
     assert!(matches!(Server::bind(o).map(|_| ()), Err(TransferError::Tls(_))));
     let trust = Some(ServerTrust::MutualTls(d.path().join("missing")));
-    let r = Client::connect("127.0.0.1", 1, &connect_options(trust, true), Default::default()).await;
+    let r = Client::connect("127.0.0.1", 1, &connect_options(trust), Default::default()).await;
     assert!(matches!(r.map(|_| ()), Err(TransferError::Tls(_))));
 }
 

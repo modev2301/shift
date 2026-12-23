@@ -1,4 +1,4 @@
-//! The server: accepts TCP, TLS and QUIC on one port and serves authenticated sessions.
+//! The server: accepts TCP and TLS on one port and serves authenticated sessions.
 //!
 //! A *control* stream carries requests. Large files additionally use *data* streams, which name
 //! the transfer they belong to by a random 128-bit id, so any number of transfers can run
@@ -17,7 +17,7 @@ use crate::transfer::framing::*;
 use crate::transfer::push::PUSH_CHECK;
 use crate::transfer::receiver::{receive_chunk, Buffers};
 use crate::transfer::sender::{send_range, SendOptions};
-use crate::transport::{listen_quic, listen_tcp, quic_binding, quic_stream, tls_binding, tune_tcp, SocketBuffers};
+use crate::transport::{listen_tcp, tls_binding, tune_tcp, SocketBuffers};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::net::{IpAddr, SocketAddr};
@@ -127,10 +127,6 @@ impl Limiter {
         self.count.fetch_add(1, Ordering::Relaxed);
         Some(Slot { limiter: self.clone(), ip })
     }
-
-    fn busy(&self) -> bool {
-        self.count.load(Ordering::Relaxed) * 2 >= self.total
-    }
 }
 
 impl Drop for Slot {
@@ -227,7 +223,6 @@ struct State {
     compress: bool,
     chunk_size: Option<usize>,
     sessions: Arc<Limiter>,
-    quic_connections: Arc<Limiter>,
     pending: Arc<Limiter>,
     transfers: Mutex<HashMap<[u8; 16], Arc<Transfer>>>,
     /// Files currently being written, so two pushes cannot interleave in one partial file.
@@ -275,7 +270,6 @@ struct Peer {
 pub struct Server {
     state: Arc<State>,
     tcp: TcpListener,
-    quic: Option<quinn::Endpoint>,
     tls: Arc<rustls::ServerConfig>,
     fingerprint: Option<Fingerprint>,
 }
@@ -298,8 +292,6 @@ impl Server {
         std::fs::create_dir_all(&opts.root)?;
         let root = opts.root.canonicalize()?;
         let tcp = listen_tcp(opts.listen, &opts.socket_buffers)?;
-        let addr = tcp.local_addr()?;
-        let quic = listen_quic(addr, tls.clone()).inspect_err(|e| warn!("QUIC disabled, serving TCP only: {e}")).ok();
         let extensions = opts.allowed_extensions.filter(|v| !v.iter().any(|e| e == "*"));
         let state = State {
             root,
@@ -311,20 +303,15 @@ impl Server {
             compress: opts.compress,
             chunk_size: opts.chunk_size,
             sessions: Limiter::new(opts.max_sessions_per_ip, opts.max_sessions),
-            quic_connections: Limiter::new(opts.max_sessions_per_ip, opts.max_sessions),
             pending: Limiter::new(MAX_PENDING_PER_IP, MAX_PENDING),
             transfers: Mutex::default(),
             destinations: Mutex::default(),
         };
-        Ok(Self { state: Arc::new(state), tcp, quic, tls, fingerprint })
+        Ok(Self { state: Arc::new(state), tcp, tls, fingerprint })
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr, TransferError> {
         Ok(self.tcp.local_addr()?)
-    }
-
-    pub fn has_quic(&self) -> bool {
-        self.quic.is_some()
     }
 
     /// Fingerprint clients can pin. `None` with mutual TLS, where they verify against the CA.
@@ -335,9 +322,6 @@ impl Server {
     /// Serve until dropped. Dropping the future aborts all connections.
     pub async fn run(self) {
         let mut tasks = JoinSet::new();
-        if let Some(endpoint) = self.quic {
-            tasks.spawn(accept_quic(self.state.clone(), endpoint));
-        }
         let acceptor = tokio_rustls::TlsAcceptor::from(self.tls);
         loop {
             tokio::select! {
@@ -389,66 +373,6 @@ async fn serve_tcp(state: Arc<State>, stream: TcpStream, ip: IpAddr, acceptor: t
         Ok(Ok(None)) => {}
         Ok(Err(e)) => warn!(%ip, "connection rejected: {e}"),
         Err(_) => warn!(%ip, "connection timed out before authenticating"),
-    }
-}
-
-async fn accept_quic(state: Arc<State>, endpoint: quinn::Endpoint) {
-    let mut tasks = JoinSet::new();
-    loop {
-        tokio::select! {
-            incoming = endpoint.accept() => {
-                let Some(incoming) = incoming else { return };
-                // Under load, make clients prove their address before spending resources on them.
-                if state.quic_connections.busy() && !incoming.remote_address_validated() {
-                    let _ = incoming.retry();
-                    continue;
-                }
-                let ip = incoming.remote_address().ip().to_canonical();
-                match state.quic_connections.acquire(ip) {
-                    Some(slot) => {
-                        tasks.spawn(serve_quic(state.clone(), incoming, ip, slot));
-                    }
-                    None => {
-                        warn!(%ip, "too many QUIC connections");
-                        incoming.refuse();
-                    }
-                }
-            }
-            Some(_) = tasks.join_next() => {}
-        }
-    }
-}
-
-async fn serve_quic(state: Arc<State>, incoming: quinn::Incoming, ip: IpAddr, _slot: Slot) {
-    let conn = match tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await {
-        Ok(Ok(c)) => c,
-        Ok(Err(e)) => return warn!(%ip, "QUIC handshake failed: {e}"),
-        Err(_) => return warn!(%ip, "QUIC handshake timed out"),
-    };
-    let binding = match quic_binding(&conn) {
-        Ok(b) => b,
-        Err(e) => return warn!(%ip, "{e}"),
-    };
-    let peer = Peer { ip, channel: Channel { binding, mutual_tls: state.require_tls } };
-    let mut streams = JoinSet::new();
-    loop {
-        // A connection without any stream is idle, or never authenticated. Do not keep it.
-        let idle = streams.is_empty();
-        tokio::select! {
-            accepted = conn.accept_bi() => match accepted {
-                Ok((send, recv)) => match state.pending.acquire(ip) {
-                    Some(slot) => {
-                        streams.spawn(serve_stream(state.clone(), quic_stream(send, recv), peer, slot));
-                    }
-                    None => warn!(%ip, "too many unauthenticated streams"),
-                },
-                Err(_) => return,
-            },
-            Some(_) = streams.join_next() => {}
-            _ = tokio::time::sleep(HANDSHAKE_TIMEOUT), if idle => {
-                return conn.close(1u8.into(), b"idle");
-            }
-        }
     }
 }
 

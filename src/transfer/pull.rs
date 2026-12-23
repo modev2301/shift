@@ -69,7 +69,7 @@ impl Client {
             file: remote.to_string(),
             file_size: size,
             rtt_ms: self.rtt.as_secs_f64() * 1000.0,
-            transport: self.transport_name().await,
+            transport: self.transport_name(),
             ranges_total: plan.len(),
             ranges_resumed: verified.len(),
             ..Default::default()

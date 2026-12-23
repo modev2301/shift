@@ -49,16 +49,18 @@ impl Env {
     }
 
     fn server(&self, args: &[&str]) -> Running {
-        let mut child = self.cmd(&["server"]).args(args).stderr(Stdio::piped()).spawn().unwrap();
-        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
-        let port = loop {
+        let child = self.cmd(&["server"]).args(args).stderr(Stdio::piped()).spawn().unwrap();
+        // Created first, so that a panic below still stops the server.
+        let mut server = Running { child, port: 0 };
+        let mut lines = BufReader::new(server.child.stderr.take().unwrap()).lines();
+        server.port = loop {
             let line = lines.next().expect("server exited").unwrap();
             if let Some(rest) = line.strip_prefix("Listening on 127.0.0.1:") {
-                break rest.split(' ').next().unwrap().parse().unwrap();
+                break rest.split(',').next().unwrap().parse().unwrap();
             }
         };
         std::thread::spawn(move || lines.for_each(drop));
-        Running { child, port }
+        server
     }
 }
 
@@ -168,7 +170,7 @@ fn encrypted_modes() {
         let dest = format!("127.0.0.1:{}:/", s.port);
         let o = e.run(&["--tls-dir", "certs", "--json", "f", &dest]);
         assert!(o.status.success(), "{}", stderr(&o));
-        assert_eq!(reports(&o)[0]["transport"], "quic");
+        assert_eq!(reports(&o)[0]["transport"], "tcp+tls");
         let o = e.run(&["--tls-dir", "certs", "--tcp", "--force", "--json", "f", &dest]);
         assert_eq!(reports(&o)[0]["transport"], "tcp+tls");
         assert!(!e.run(&["f", &dest]).status.success(), "plaintext must be refused");

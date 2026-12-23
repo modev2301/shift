@@ -136,9 +136,8 @@ class Bench:
         base = [binary, "-c", w / "config.toml", "--force", "--json"]
         secure = [*base, "--tls-dir", w / "certs"]
         return [
-            ("shift --tcp (plaintext)", [*base, "--tcp", self.src, f"{self.host}:2300:/out.bin"], plain),
-            ("shift --tls --tcp", [*secure, "--tcp", self.src, f"{self.host}:2301:/out.bin"], tls),
-            ("shift --tls (QUIC)", [*secure, self.src, f"{self.host}:2301:/out.bin"], tls),
+            ("shift (plaintext)", [*base, self.src, f"{self.host}:2300:/out.bin"], plain),
+            ("shift --tls", [*secure, self.src, f"{self.host}:2301:/out.bin"], tls),
         ]
 
     def tools(self):

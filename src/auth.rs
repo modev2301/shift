@@ -1,7 +1,7 @@
 //! Shared-token authentication.
 //!
 //! The token itself never crosses the wire. Each side sends a random nonce and proves knowledge of
-//! the token with an HMAC-SHA256 over both nonces, the stream's role, and (over TLS/QUIC) keying
+//! the token with an HMAC-SHA256 over both nonces, the stream's role, and (over TLS) keying
 //! material exported from the TLS session. Binding to the TLS session means a proof captured by a
 //! machine-in-the-middle cannot be replayed onto a different session.
 //!

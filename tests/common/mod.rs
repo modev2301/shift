@@ -62,21 +62,20 @@ impl TestServer {
     }
 
     pub async fn client(&self) -> Client {
-        client(self.port, None, false, TransferOptions::default()).await.unwrap()
+        client(self.port, None, TransferOptions::default()).await.unwrap()
     }
 }
 
-pub fn connect_options(trust: Option<ServerTrust>, force_tcp: bool) -> ConnectOptions {
-    ConnectOptions { token: Some(TOKEN.into()), trust, force_tcp, ..Default::default() }
+pub fn connect_options(trust: Option<ServerTrust>) -> ConnectOptions {
+    ConnectOptions { token: Some(TOKEN.into()), trust, ..Default::default() }
 }
 
 pub async fn client(
     port: u16,
     trust: Option<ServerTrust>,
-    force_tcp: bool,
     opts: TransferOptions,
 ) -> Result<Client, shift::TransferError> {
-    Client::connect("127.0.0.1", port, &connect_options(trust, force_tcp), opts).await
+    Client::connect("127.0.0.1", port, &connect_options(trust), opts).await
 }
 
 pub fn write(dir: &Path, name: &str, data: &[u8]) -> PathBuf {

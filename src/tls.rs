@@ -1,4 +1,4 @@
-//! TLS configuration shared by TCP and QUIC.
+//! TLS configuration.
 //!
 //! * Servers started with `--tls` present `server.pem` and require client certificates issued by
 //!   `ca.pem` (mutual TLS).
