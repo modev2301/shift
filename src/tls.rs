@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 const ALPN: &[u8] = b"shift/2";
 /// Label for the exported keying material that authentication proofs are bound to.
-pub const EXPORTER_LABEL: &[u8] = b"EXPORTER-shift-v2-auth";
+pub const EXPORTER_LABEL: &[u8] = b"EXPORTER-shift-v3-auth";
 /// Used when `tls-keygen` is given no `--san`.
 pub const DEFAULT_SANS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
 

@@ -1,4 +1,4 @@
-//! Wire format, protocol version 2. See `docs/PROTOCOL.md`.
+//! Wire format, protocol version 3. See `docs/PROTOCOL.md`.
 //!
 //! A connection to the server's single port starts with a mutual
 //! authentication handshake, then carries frames: `type (u8) | length (u32 LE) | payload`.
@@ -14,7 +14,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const MAGIC: [u8; 4] = *b"SHFT";
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 3;
 
 /// Largest control frame. Bounds manifests, range lists and paths.
 pub const MAX_CONTROL_FRAME: usize = 1024 * 1024;

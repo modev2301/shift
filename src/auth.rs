@@ -39,8 +39,8 @@ pub enum Side {
 impl Side {
     fn label(self) -> &'static [u8] {
         match self {
-            Side::Client => b"shift-v2-client",
-            Side::Server => b"shift-v2-server",
+            Side::Client => b"shift-v3-client",
+            Side::Server => b"shift-v3-server",
         }
     }
 }

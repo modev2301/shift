@@ -1,4 +1,4 @@
-# Protocol, version 2
+# Protocol, version 3
 
 Implemented in `src/transfer/`.
 
