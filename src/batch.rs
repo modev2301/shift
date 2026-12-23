@@ -26,8 +26,19 @@ const BATCH_PATH_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone)]
 pub enum Item {
-    Push { local: PathBuf, remote: String, size: u64, opts: PushOptions },
-    Pull { remote: String, local: PathBuf, size: u64, opts: PullOptions },
+    Push {
+        local: PathBuf,
+        remote: String,
+        size: u64,
+        opts: PushOptions,
+    },
+    /// The size may be `u64::MAX` if unknown.
+    Pull {
+        remote: String,
+        local: PathBuf,
+        size: u64,
+        opts: PullOptions,
+    },
 }
 
 impl Item {

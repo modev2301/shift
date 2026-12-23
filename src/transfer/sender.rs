@@ -5,7 +5,7 @@ use crate::base::FileRange;
 use crate::compression::compress_if_worthwhile;
 use crate::error::TransferError;
 use crate::file_io::{blocking, read_exact_at};
-use crate::integrity::Hash;
+use crate::integrity::{Hash, PartHasher};
 use std::fs::File;
 use std::sync::Arc;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -26,20 +26,20 @@ struct Chunk {
     buf: Vec<u8>,
     len: usize,
     compressed: Option<Vec<u8>>,
-    hasher: blake3::Hasher,
+    hasher: Option<PartHasher>,
 }
 
-/// Send `range` of `file`, returning the hash of its content.
+/// Send `range` of `file`. With `hasher`, returns the hash of its content.
 pub async fn send_range<W: AsyncWrite + Unpin>(
     w: &mut W,
     file: &Arc<File>,
     range: FileRange,
     opts: SendOptions,
+    mut hasher: Option<PartHasher>,
     mut on_sent: impl FnMut(u64),
-) -> Result<Hash, TransferError> {
+) -> Result<Option<Hash>, TransferError> {
     // Buffer and hasher travel to the blocking thread and back, so neither is copied per chunk.
     let mut buf = vec![0u8; range.size().min(opts.chunk_size as u64) as usize];
-    let mut hasher = blake3::Hasher::new();
     let mut offset = range.start;
     while offset < range.end {
         let len = (range.end - offset).min(buf.len() as u64) as usize;
@@ -51,7 +51,9 @@ pub async fn send_range<W: AsyncWrite + Unpin>(
                 }
                 _ => e.into(),
             })?;
-            hasher.update(&buf[..len]);
+            if let Some(h) = &mut hasher {
+                h.update(&buf[..len]);
+            }
             let compressed = if opts.compress { compress_if_worthwhile(&buf[..len]) } else { None };
             Ok(Chunk { buf, len, compressed, hasher })
         })
@@ -63,5 +65,5 @@ pub async fn send_range<W: AsyncWrite + Unpin>(
         (buf, hasher) = (chunk.buf, chunk.hasher);
     }
     w.flush().await.map_err(|e| TransferError::NetworkError(e.to_string()))?;
-    Ok(*hasher.finalize().as_bytes())
+    Ok(hasher.map(PartHasher::finish))
 }

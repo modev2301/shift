@@ -2,6 +2,7 @@
 //! destination paths.
 
 use crate::client::ListEntry;
+use crate::resume::SourceId;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
@@ -61,6 +62,7 @@ pub struct Upload {
     pub local: PathBuf,
     pub remote: String,
     pub size: u64,
+    pub mtime_ns: i64,
 }
 
 /// `/`-separated form of a relative path. `None` if it is not valid UTF-8.
@@ -113,7 +115,7 @@ pub fn plan_uploads(sources: &[String], dest: &RemotePath, recursive: bool) -> R
                 let name = path.file_name().ok_or_else(|| format!("{}: no file name", path.display()))?;
                 join(to_remote_or_err(Path::new(name))?)
             };
-            out.push(Upload { local: path.clone(), remote, size: meta.len() });
+            out.push(Upload { local: path.clone(), remote, size: meta.len(), mtime_ns: SourceId::of(&meta).mtime_ns });
             continue;
         }
         if !meta.is_dir() {
@@ -135,8 +137,9 @@ pub fn plan_uploads(sources: &[String], dest: &RemotePath, recursive: bool) -> R
                 continue;
             }
             let rel = entry.path().strip_prefix(path).map_err(|e| e.to_string())?;
-            let size = entry.metadata().map_err(|e| e.to_string())?.len();
-            out.push(Upload { local: entry.path().into(), remote: join(to_remote_or_err(&prefix.join(rel))?), size });
+            let SourceId { size, mtime_ns } = SourceId::of(&entry.metadata().map_err(|e| e.to_string())?);
+            let remote = join(to_remote_or_err(&prefix.join(rel))?);
+            out.push(Upload { local: entry.path().into(), remote, size, mtime_ns });
         }
     }
 
@@ -155,7 +158,15 @@ pub fn plan_uploads(sources: &[String], dest: &RemotePath, recursive: bool) -> R
 pub struct Download {
     pub remote: String,
     pub local: PathBuf,
-    pub size: u64,
+    /// `None` if not known yet.
+    pub source: Option<SourceId>,
+}
+
+impl Download {
+    /// `u64::MAX` if unknown.
+    pub fn size(&self) -> u64 {
+        self.source.map_or(u64::MAX, |s| s.size)
+    }
 }
 
 /// Map the recursive listing of `source` to local files below the existing directory `dest`, with
@@ -169,11 +180,16 @@ pub fn plan_downloads(source: &RemotePath, listing: &[ListEntry], dest: &Path) -
         ("", x) | (x, "") => x.to_string(),
         _ => format!("{a}/{b}"),
     };
+    let dest = dest.canonicalize().map_err(|e| format!("{}: {e}", dest.display()))?;
     let mut out = Vec::new();
     for e in listing.iter().filter(|e| !e.is_dir) {
-        let local = crate::paths::resolve_under_root(dest, &join(name, &e.path))
+        let local = crate::paths::resolve_under_canonical(&dest, &join(name, &e.path))
             .map_err(|err| format!("{:?}: unsafe name in the server's listing: {err}", e.path))?;
-        out.push(Download { remote: join(dir, &e.path), local, size: e.size });
+        out.push(Download {
+            remote: join(dir, &e.path),
+            local,
+            source: Some(SourceId { size: e.size, mtime_ns: e.mtime_ns }),
+        });
     }
     Ok(out)
 }
@@ -236,7 +252,7 @@ mod tests {
     fn maps_downloads_and_confines_them() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().canonicalize().unwrap();
-        let entry = |path: &str, is_dir| ListEntry { path: path.into(), is_dir, size: 1 };
+        let entry = |path: &str, is_dir| ListEntry { path: path.into(), is_dir, size: 1, mtime_ns: 0 };
         let plan = |src: &str, e: ListEntry| plan_downloads(&remote(src), &[e], d.path());
         let one = |src: &str, path: &str| {
             let p = plan(src, entry(path, false)).unwrap().remove(0);

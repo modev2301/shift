@@ -1,27 +1,31 @@
 use clap::{Args, Parser, Subcommand};
 use shift::batch::{self, Item};
 use shift::credentials::Credentials;
+use shift::file_io::blocking;
+use shift::integrity::{hash_file, Hash};
 use shift::remote::{plan_downloads, plan_uploads, Download, RemotePath, Upload};
+use shift::resume::SourceId;
 use shift::transport::SocketBuffers;
 use shift::utils::{format_bytes, to_hex};
 use shift::{
-    Client, Config, ConnectOptions, ManifestEntry, PullOptions, PushOptions, Server, ServerOptions, ServerTrust,
-    TransferOptions, TransferReport, TransferStatus,
+    Client, Config, ConnectOptions, ManifestEntry, PullOptions, PushOptions, QuickCheck, Server, ServerOptions,
+    ServerTrust, TransferOptions, TransferReport, TransferStatus,
 };
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
-/// Parallel, resumable, authenticated file transfer.
-///
-/// Upload:    shift [OPTIONS] SOURCE... HOST[:PORT]:/PATH
-/// Download:  shift [OPTIONS] HOST[:PORT]:/PATH... DEST
 #[cfg(target_env = "musl")]
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// Parallel, resumable, authenticated file transfer.
+///
+/// Upload:    shift [OPTIONS] SOURCE... HOST[:PORT]:/PATH
+/// Download:  shift [OPTIONS] HOST[:PORT]:/PATH... DEST
 #[derive(Parser)]
 #[command(name = "shift", version, verbatim_doc_comment, subcommand_negates_reqs = true)]
 struct Cli {
@@ -33,11 +37,11 @@ struct Cli {
     #[arg(long)]
     force: bool,
 
-    /// Send only the changed parts of files even on a fast network [default: only on slower ones]
-    #[arg(long, conflicts_with = "whole_file")]
-    delta: bool,
+    /// Compare the content of files even if size and modification time are the same
+    #[arg(long, conflicts_with = "force")]
+    checksum: bool,
 
-    /// Send changed files in full
+    /// Send changed files in full instead of only the changed parts
     #[arg(short = 'W', long)]
     whole_file: bool,
 
@@ -310,7 +314,7 @@ async fn connect(cli: &Cli, config: &Config, remote: &RemotePath) -> Result<Clie
         streams: cli.streams.map(usize::from).or(c.parallel_streams),
         chunk_size: c.buffer_size,
         compress: c.enable_compression,
-        delta: if cli.delta { Some(true) } else { cli.whole_file.then_some(false) },
+        whole_files: cli.whole_file,
         show_progress: !cli.json,
     };
     Ok(Client::connect(&remote.host, port, &connect, opts).await?)
@@ -319,6 +323,7 @@ async fn connect(cli: &Cli, config: &Config, remote: &RemotePath) -> Result<Clie
 /// Outcome of a whole run.
 #[derive(Default)]
 struct Tally {
+    many: bool,
     transferred: usize,
     unchanged: usize,
     failed: usize,
@@ -344,7 +349,10 @@ impl Tally {
             TransferStatus::Skipped => self.unchanged += 1,
             TransferStatus::Failed => self.failed += 1,
         }
-        report(cli, &r);
+        // In a big directory, this would drown everything else.
+        if r.status != TransferStatus::Skipped || cli.json || cli.stats || !self.many {
+            report(cli, &r);
+        }
     }
 
     /// Print a summary, and return whether everything succeeded.
@@ -417,8 +425,8 @@ async fn pull(cli: &Cli, config: &Config, sources: Vec<RemotePath>, dest: &str) 
                 let name = source.path.rsplit('/').next().filter(|n| !n.is_empty());
                 let name = name.ok_or("the remote path is a directory (use -r)")?;
                 let local = if dest_is_dir { dest_path.join(name) } else { dest_path.clone() };
-                let size = l.map_or(u64::MAX, |l| l.entries[0].size);
-                plan.push(Download { remote: source.path.clone(), local, size });
+                let known = l.map(|l| SourceId { size: l.entries[0].size, mtime_ns: l.entries[0].mtime_ns });
+                plan.push(Download { remote: source.path.clone(), local, source: known });
             }
         }
     }
@@ -427,107 +435,142 @@ async fn pull(cli: &Cli, config: &Config, sources: Vec<RemotePath>, dest: &str) 
     if let Some(d) = plan.iter().find(|d| !seen.insert(&d.local)) {
         return Err(format!("several files would be written to {}", d.local.display()).into());
     }
-    plan.sort_by_key(|d| std::cmp::Reverse(d.size));
-    let mut tally = Tally::default();
-    if !cli.force && plan.len() > 1 {
-        plan = without_unchanged(cli, &mut client, plan, &mut tally).await?;
+    let mut tally = Tally { many: plan.len() > 1, ..Default::default() };
+    if !cli.force {
+        plan = outdated_downloads(cli, &mut client, plan, &mut tally).await?;
     }
-    let opts = PullOptions { skip_unchanged: !cli.force && plan.len() == 1 && tally.total() == 0 };
-    let items = plan.into_iter().map(|d| Item::Pull { remote: d.remote, local: d.local, size: d.size, opts });
+    plan.sort_by_key(|d| std::cmp::Reverse(d.size()));
+    let items = plan.into_iter().map(|d| {
+        // Files that were not listed have not been compared either.
+        let skip_unchanged = !cli.force && d.source.is_none();
+        let opts = PullOptions { skip_unchanged, always_compare_content: cli.checksum };
+        Item::Pull { size: d.size(), remote: d.remote, local: d.local, opts }
+    });
     batch::run(&mut client, items.collect(), |item, result| tally.add(cli, &item.name(), result)).await;
     client.close();
     Ok(tally.finish(cli, start))
 }
 
-/// Drop files whose local copy is identical, asking about all of them at once.
-async fn without_unchanged(
+fn unchanged(client: &Client, file: String, size: u64) -> TransferReport {
+    TransferReport {
+        file,
+        status: TransferStatus::Skipped,
+        file_size: size,
+        transport: client.transport_name(),
+        ..Default::default()
+    }
+}
+
+/// Hash many files. Some may have disappeared.
+async fn hash_all(files: Vec<PathBuf>) -> Result<Vec<Result<(u64, Hash), shift::TransferError>>, Error> {
+    // One after the other: each uses all CPUs.
+    Ok(blocking(move || Ok(files.iter().map(|f| hash_file(f)).collect())).await?)
+}
+
+/// Drop files whose local copy is up to date.
+async fn outdated_downloads(
     cli: &Cli,
     client: &mut Client,
     plan: Vec<Download>,
     tally: &mut Tally,
 ) -> Result<Vec<Download>, Error> {
+    let mut needed = Vec::new();
+    let mut unclear = Vec::new();
+    for d in plan {
+        match d.source.map(|s| QuickCheck::new(s, &d.local)) {
+            None | Some(QuickCheck::Needed) => needed.push(d),
+            Some(QuickCheck::UpToDate) if !cli.checksum => {
+                tally.add(cli, "", Ok(unchanged(client, d.remote.clone(), d.size())));
+            }
+            Some(_) => unclear.push(d),
+        }
+    }
+    let hashes = hash_all(unclear.iter().map(|d| d.local.clone()).collect()).await?;
     let mut entries = Vec::new();
     let mut candidates = Vec::new();
-    let mut needed = Vec::new();
-    for d in plan {
-        // Hashing the local file is pointless if the listing already shows a different size.
-        let same_size = std::fs::metadata(&d.local).is_ok_and(|m| m.is_file() && [m.len(), u64::MAX].contains(&d.size));
-        if !same_size {
-            needed.push(d);
-            continue;
+    for (d, hash) in unclear.into_iter().zip(hashes) {
+        match hash {
+            Ok((size, hash)) => {
+                entries.push(ManifestEntry { path: d.remote.clone(), size, hash });
+                candidates.push(d);
+            }
+            Err(_) => needed.push(d),
         }
-        let local = d.local.clone();
-        let (size, hash) = shift::file_io::blocking(move || shift::integrity::hash_file(&local)).await?;
-        entries.push(ManifestEntry { path: d.remote.clone(), size, hash });
-        candidates.push(d);
     }
-    let have = client.check_manifest(&entries).await?;
-    for ((d, entry), have) in candidates.into_iter().zip(entries).zip(have) {
+    for (d, have) in candidates.into_iter().zip(client.check_manifest(&entries).await?) {
         if have {
-            let skipped = TransferReport {
-                file: d.remote,
-                status: TransferStatus::Skipped,
-                file_size: entry.size,
-                transport: client.transport_name(),
-                ..Default::default()
-            };
-            tally.add(cli, "", Ok(skipped));
+            tally.add(cli, "", Ok(unchanged(client, d.remote.clone(), d.size())));
         } else {
             needed.push(d);
         }
     }
-    needed.sort_by_key(|d| std::cmp::Reverse(d.size));
     Ok(needed)
 }
 
-async fn push(cli: &Cli, config: &Config, dest: RemotePath, mut uploads: Vec<Upload>) -> Result<bool, Error> {
+/// Drop files the server has already. The others come with their hash if it had to be computed.
+async fn outdated_uploads(
+    cli: &Cli,
+    client: &mut Client,
+    uploads: Vec<Upload>,
+    tally: &mut Tally,
+) -> Result<Vec<(Upload, Option<Hash>)>, Error> {
+    let files: Vec<_> =
+        uploads.iter().map(|u| (u.remote.as_str(), SourceId { size: u.size, mtime_ns: u.mtime_ns })).collect();
+    let checks = client.quick_check(&files).await?;
+    let mut needed = Vec::new();
+    let mut unclear = Vec::new();
+    let mut skip = |client: &Client, u: &Upload| {
+        let _ = shift::resume::delete_checkpoint(&u.local);
+        tally.add(cli, "", Ok(unchanged(client, u.local.display().to_string(), u.size)));
+    };
+    for (u, check) in uploads.into_iter().zip(checks) {
+        match check {
+            QuickCheck::Needed => needed.push((u, None)),
+            QuickCheck::UpToDate if !cli.checksum => skip(client, &u),
+            _ => unclear.push(u),
+        }
+    }
+    let hashes = hash_all(unclear.iter().map(|u| u.local.clone()).collect()).await?;
+    let mut entries = Vec::new();
+    let mut candidates = Vec::new();
+    for (u, hash) in unclear.into_iter().zip(hashes) {
+        match hash {
+            Ok((size, hash)) => {
+                entries.push(ManifestEntry { path: u.remote.clone(), size, hash });
+                candidates.push((u, Some(hash)));
+            }
+            // The transfer will report why it cannot be read.
+            Err(_) => needed.push((u, None)),
+        }
+    }
+    for (candidate, have) in candidates.into_iter().zip(client.check_manifest(&entries).await?) {
+        if have {
+            skip(client, &candidate.0);
+        } else {
+            needed.push(candidate);
+        }
+    }
+    needed.sort_by_key(|(u, _)| std::cmp::Reverse(u.size));
+    Ok(needed)
+}
+
+async fn push(cli: &Cli, config: &Config, dest: RemotePath, uploads: Vec<Upload>) -> Result<bool, Error> {
     if uploads.is_empty() {
         return Err("no files to transfer".into());
     }
     let start = Instant::now();
     let mut client = connect(cli, config, &dest).await?;
-    let check = !cli.force;
-    let mut tally = Tally::default();
-    let mut hashes = std::collections::HashMap::new();
-
-    // For several files, ask about all of them at once instead of one round trip each.
-    if check && uploads.len() > 1 {
-        let mut entries = Vec::with_capacity(uploads.len());
-        let mut readable = Vec::with_capacity(uploads.len());
-        for u in uploads {
-            let local = u.local.clone();
-            match shift::file_io::blocking(move || shift::integrity::hash_file(&local)).await {
-                Ok((size, hash)) => {
-                    entries.push(ManifestEntry { path: u.remote.clone(), size, hash });
-                    readable.push(u);
-                }
-                Err(e) => tally.add(cli, &u.local.display().to_string(), Err(e)),
-            }
-        }
-        let have = client.check_manifest(&entries).await?;
-        uploads = Vec::new();
-        for ((upload, entry), have) in readable.into_iter().zip(entries).zip(have) {
-            if have {
-                let _ = shift::resume::delete_checkpoint(&upload.local);
-                let skipped = TransferReport {
-                    file: upload.local.display().to_string(),
-                    status: TransferStatus::Skipped,
-                    file_size: entry.size,
-                    transport: client.transport_name(),
-                    ..Default::default()
-                };
-                tally.add(cli, "", Ok(skipped));
-            } else {
-                hashes.insert(upload.remote.clone(), entry.hash);
-                uploads.push(upload);
-            }
-        }
-    }
-
-    let items = uploads.into_iter().map(|u| {
-        let known_hash = hashes.get(&u.remote).copied();
-        // The manifest has already established that these files are needed.
-        let opts = PushOptions { skip_unchanged: check && known_hash.is_none(), known_hash };
+    let mut tally = Tally { many: uploads.len() > 1, ..Default::default() };
+    // Several files are compared all at once instead of with a round trip each.
+    let compare_now = !cli.force && uploads.len() > 1;
+    let needed = if compare_now {
+        outdated_uploads(cli, &mut client, uploads, &mut tally).await?
+    } else {
+        uploads.into_iter().map(|u| (u, None)).collect()
+    };
+    let items = needed.into_iter().map(|(u, known_hash)| {
+        let skip_unchanged = !cli.force && !compare_now;
+        let opts = PushOptions { skip_unchanged, always_compare_content: cli.checksum, known_hash };
         Item::Push { local: u.local, remote: u.remote, size: u.size, opts }
     });
     batch::run(&mut client, items.collect(), |item, result| tally.add(cli, &item.name(), result)).await;
@@ -540,11 +583,11 @@ fn report(cli: &Cli, r: &TransferReport) {
         println!("{}", serde_json::to_string(r).expect("report serialises"));
     }
     let file = printable(&r.file);
-    match r.status {
-        TransferStatus::Failed => eprintln!("{}: FAILED: {}", file, r.error.as_deref().unwrap_or_default()),
-        _ if cli.json => {}
-        TransferStatus::Skipped => eprintln!("{}: unchanged, skipped ({})", file, format_bytes(r.file_size)),
-        TransferStatus::Completed if cli.stats => eprintln!(
+    let line = match r.status {
+        TransferStatus::Failed => format!("{}: FAILED: {}", file, r.error.as_deref().unwrap_or_default()),
+        _ if cli.json => return,
+        TransferStatus::Skipped => format!("{}: unchanged, skipped ({})", file, format_bytes(r.file_size)),
+        TransferStatus::Completed if cli.stats => format!(
             "{}: {} in {} ms, {:.1} MiB/s, {}, streams {}->{} ({} replaced), rtt {:.2} ms, ranges {} ({} resumed)",
             file,
             format_bytes(r.bytes),
@@ -559,8 +602,10 @@ fn report(cli: &Cli, r: &TransferReport) {
             r.ranges_resumed,
         ),
         TransferStatus::Completed if r.bytes_reused > 0 => {
-            eprintln!("{}: done ({}, {} sent)", file, format_bytes(r.file_size), format_bytes(r.bytes))
+            format!("{}: done ({}, {} sent)", file, format_bytes(r.file_size), format_bytes(r.bytes))
         }
-        TransferStatus::Completed => eprintln!("{}: done ({})", file, format_bytes(r.file_size)),
-    }
+        TransferStatus::Completed => format!("{}: done ({})", file, format_bytes(r.file_size)),
+    };
+    // In one piece: stderr is not buffered, and there may be very many files.
+    let _ = std::io::stderr().write_all(format!("{line}\n").as_bytes());
 }

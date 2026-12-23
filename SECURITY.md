@@ -32,6 +32,9 @@ public issues.
 
 ## What is not protected
 
+- **Files changed without a trace.** Shift takes files of the same size and modification time for
+  identical, as rsync does. Someone who can alter a file on either side and restore its modification
+  time can hide that from it. `--checksum` compares the content.
 - **Weak tokens.** Someone who impersonates the server, or connects to it, cannot get the token, but
   an impersonator receives a proof against which to test guesses offline. The generated token has
   far too much entropy for that. A password someone made up may not. `--pin` and `--tls` prevent it.
@@ -42,8 +45,8 @@ public issues.
 - **All clients are equal.** Anyone with the token or a client certificate can read, overwrite and
   add any file below the server's directory. `server.access` can make the server read-only or
   write-only, for everyone. There are no per-user rights, and no revocation other than changing the
-  token or regenerating all certificates. A write-only server still tells clients whether a file with
-  a hash they supply exists.
+  token or regenerating all certificates. A write-only server still tells clients whether a file
+  exists that has the name and hash, or the name, size and modification time, they supply.
 - **Local users of the server machine.** Someone who can already write to the served directory could
   exchange a directory for a symlink between check and use.
 - **Denial of service.** An authenticated client can fill the disk; set `max_file_size` and use a

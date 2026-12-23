@@ -38,7 +38,7 @@ pub mod transport;
 pub mod utils;
 
 pub use base::{FileRange, TransferReport, TransferStatus};
-pub use client::{Client, ListEntry, Listing, ManifestEntry, PullOptions, TransferOptions};
+pub use client::{Client, ListEntry, Listing, ManifestEntry, PullOptions, QuickCheck, TransferOptions};
 pub use config::{Access, Config};
 pub use error::TransferError;
 pub use server::{Server, ServerOptions};

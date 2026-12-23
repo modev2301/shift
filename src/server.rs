@@ -5,22 +5,23 @@
 //! concurrently without further ports.
 
 use crate::auth::{random_bytes, validate_server_token, AuthKey};
-use crate::base::FileRange;
+use crate::base::{plan_ranges, FileRange};
+use crate::client::QuickCheck;
 use crate::config::{Access, Config, DEFAULT_PORT, MAX_STREAMS};
 use crate::error::TransferError;
-use crate::file_io::{apply_metadata, blocking, mode_of, open_part};
-use crate::integrity::{hash_range, Hash};
-use crate::paths::{part_path, resolve_under_root, MAX_PATH_LEN};
+use crate::file_io::{apply_metadata, blocking, copy_at, mode_of, open_part, start_writeback, write_all_at};
+use crate::integrity::{combine, hash_open_file, hash_part, hash_parts, Hash, PartHasher};
+use crate::paths::{part_path, resolve_under_canonical, MAX_PATH_LEN};
 use crate::resume::SourceId;
 use crate::tls::{self, Fingerprint};
 use crate::transfer::delta;
 use crate::transfer::framing::*;
-use crate::transfer::inline::Content;
-use crate::transfer::pull::{PULL_CHECK, PULL_COMPRESS};
-use crate::transfer::push::PUSH_CHECK;
+use crate::transfer::inline::{store_all, Content, MORE};
+use crate::transfer::push::{ALLOW_COMPRESSION, COMPARE_CONTENT, COMPARE_HASH, COMPARE_QUICK, WANT_SIGNATURE};
 use crate::transfer::receiver::{receive_chunk, Buffers};
 use crate::transfer::sender::{send_range, SendOptions};
 use crate::transport::{listen_tcp, tls_binding, tune_tcp, SocketBuffers};
+use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::net::{IpAddr, SocketAddr};
@@ -40,6 +41,9 @@ const MAX_PENDING_PER_IP: usize = MAX_STREAMS + 16;
 const MAX_PENDING: usize = 4 * MAX_PENDING_PER_IP;
 /// Size at which a batch of directory entries is sent.
 const LIST_BATCH: usize = 64 * 1024;
+/// Limits of a batch of small files, which is held in memory.
+const MAX_BATCH_FILES: usize = 64;
+const MAX_BATCH_BYTES: usize = 1024 * 1024;
 /// First byte of a TLS handshake record. The shift protocol starts with `S`.
 const TLS_HANDSHAKE: u8 = 0x16;
 
@@ -167,6 +171,12 @@ struct Transfer {
     kind: Kind,
     file: Arc<File>,
     size: u64,
+    /// The ranges clients normally use. Their hashes combine into that of the file.
+    plan: Vec<FileRange>,
+    /// Hashes of ranges of the plan, with the value of `writes` from before reading the data.
+    hashes: Mutex<HashMap<usize, (usize, Hash)>>,
+    /// Number of finished writes to each range of the plan.
+    writes: Vec<AtomicUsize>,
     /// Writers hold this for reading; set to true, it guarantees that no write happens any more.
     sealed: RwLock<bool>,
     /// First local failure (disk full, say), reported to streams that attach later.
@@ -177,7 +187,11 @@ struct Transfer {
 
 impl Transfer {
     fn new(kind: Kind, file: File, size: u64) -> Self {
+        let plan = plan_ranges(size);
         Self {
+            writes: plan.iter().map(|_| AtomicUsize::new(0)).collect(),
+            plan,
+            hashes: Mutex::default(),
             kind,
             file: Arc::new(file),
             size,
@@ -189,14 +203,60 @@ impl Transfer {
     }
 
     fn write(&self, data: &[u8], offset: u64) -> Result<(), TransferError> {
+        self.modify(FileRange::new(offset, offset + data.len() as u64), |f| write_all_at(f, data, offset))
+    }
+
+    /// Run `write`, which may change only `range`.
+    fn modify(&self, range: FileRange, write: impl FnOnce(&File) -> std::io::Result<()>) -> Result<(), TransferError> {
         let sealed = self.sealed.read().unwrap();
         if *sealed {
             return Err(proto("transfer is already complete"));
         }
-        crate::file_io::write_all_at(&self.file, data, offset).map_err(|e| {
+        write(&self.file).map_err(|e| {
             self.failure.lock().unwrap().get_or_insert_with(|| format!("writing on the server failed: {e}"));
-            e.into()
-        })
+            TransferError::from(e)
+        })?;
+        // Counting afterwards invalidates every hash that may have missed any of this.
+        for i in self.step_of(range.start)..=self.step_of(range.end.saturating_sub(1)) {
+            self.writes[i].fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    /// Which range of the plan contains this offset.
+    fn step_of(&self, offset: u64) -> usize {
+        self.plan.first().map_or(0, |first| (offset / first.size()) as usize)
+    }
+
+    /// Position of `range` in the plan.
+    fn planned(&self, range: FileRange) -> Option<usize> {
+        let i = self.step_of(range.start);
+        (self.plan.get(i) == Some(&range)).then_some(i)
+    }
+
+    /// Read back a range that was just received, rather than at the end of the transfer.
+    fn verify_early(&self, i: usize) -> Result<(), TransferError> {
+        let range = self.plan[i];
+        let writes = self.writes[i].load(Ordering::SeqCst);
+        start_writeback(&self.file, range.start, range.size());
+        let hash = hash_part(&self.file, range, self.size)?;
+        self.hashes.lock().unwrap().insert(i, (writes, hash));
+        Ok(())
+    }
+
+    /// Hash of the whole file, reading only ranges whose hash is not known. There must be no more
+    /// writes.
+    fn hash(&self) -> Result<Hash, TransferError> {
+        let mut hashes = self.hashes.lock().unwrap().clone();
+        hashes.retain(|i, (writes, _)| *writes == self.writes[*i].load(Ordering::SeqCst));
+        let missing: Vec<usize> = (0..self.plan.len()).filter(|i| !hashes.contains_key(i)).collect();
+        if missing.len() == self.plan.len() {
+            return hash_open_file(&self.file, self.size);
+        }
+        let ranges: Vec<_> = missing.iter().map(|&i| self.plan[i]).collect();
+        let found = hash_parts(&self.file, &ranges, self.size)?;
+        hashes.extend(missing.into_iter().zip(found).map(|(i, h)| (i, (0, h))));
+        Ok(combine(&(0..self.plan.len()).map(|i| hashes[&i].1).collect::<Vec<_>>()))
     }
 }
 
@@ -210,6 +270,8 @@ struct Registration {
 impl Drop for Registration {
     fn drop(&mut self) {
         self.state.transfers.lock().unwrap().remove(&self.id);
+        // Work still running in the background must not touch the partial file any more.
+        *self.transfer.sealed.write().unwrap() = true;
         self.transfer.cancel.cancel();
     }
 }
@@ -439,26 +501,34 @@ async fn serve_control(state: &Arc<State>, s: &mut BoxStream, ip: IpAddr) -> Res
         .sessions
         .acquire(ip)
         .ok_or_else(|| TransferError::RemoteError("too many sessions; try again later".into()))?;
+    let mut batch = Batch::default();
     while let Some((ty, len)) = read_header(s).await? {
         let request = match ty {
-            frame::PUSH | frame::PULL | frame::PUT | frame::GET | frame::MANIFEST | frame::LIST => {
-                read_payload(s, len).await?
-            }
+            frame::PUSH
+            | frame::PULL
+            | frame::PUT
+            | frame::GET
+            | frame::MANIFEST
+            | frame::QUICK_CHECK
+            | frame::LIST => read_payload(s, len).await?,
             _ => return Err(proto(format!("unexpected message {ty}"))),
         };
+        if matches!(ty, frame::PUT | frame::GET) {
+            batch.add(ty, &request)?;
+            if batch.is_due() {
+                batch.serve(state, s, ip).await?;
+            }
+            continue;
+        }
+        batch.serve(state, s, ip).await?;
         // An inner error refuses this request only; an outer one ends the session.
         let refused = match ty {
-            frame::PUSH | frame::PUT if !state.access.write => {
-                Err(TransferError::PathDenied("this server is read-only".into()))
-            }
-            frame::PULL | frame::GET | frame::LIST if !state.access.read => {
-                Err(TransferError::PathDenied("this server is write-only".into()))
-            }
+            frame::PUSH if !state.access.write => Err(read_only()),
+            frame::PULL | frame::LIST if !state.access.read => Err(write_only()),
             frame::PUSH => serve_push(state, s, &request, ip).await?,
             frame::LIST => serve_list(state, s, &request).await?,
-            frame::PUT => serve_put(state, s, &request, ip).await?,
-            frame::GET => serve_get(state, s, &request, ip).await?,
             frame::PULL => serve_pull(state, s, &request, ip).await?,
+            frame::QUICK_CHECK => serve_quick_check(state, s, &request).await?,
             _ => serve_manifest(state, s, &request).await?,
         };
         if let Err(e) = refused {
@@ -469,13 +539,21 @@ async fn serve_control(state: &Arc<State>, s: &mut BoxStream, ip: IpAddr) -> Res
     Ok(())
 }
 
+fn read_only() -> TransferError {
+    TransferError::PathDenied("this server is read-only".into())
+}
+
+fn write_only() -> TransferError {
+    TransferError::PathDenied("this server is write-only".into())
+}
+
 type Served = Result<Result<(), TransferError>, TransferError>;
 
 /// Does `path` hold exactly this content?
 fn has_content(path: &Path, size: u64, hash: &Hash) -> bool {
     let check = || -> Result<bool, TransferError> {
         let meta = std::fs::metadata(path)?;
-        Ok(meta.is_file() && meta.len() == size && hash_range(&File::open(path)?, 0, size)? == *hash)
+        Ok(meta.is_file() && meta.len() == size && hash_open_file(&File::open(path)?, size)? == *hash)
     };
     check().unwrap_or(false)
 }
@@ -489,12 +567,38 @@ async fn serve_manifest(state: &Arc<State>, s: &mut BoxStream, request: &[u8]) -
     let root = state.root.clone();
     let check = blocking(move || {
         entries
-            .iter()
-            .map(|(path, size, hash)| Ok(has_content(&resolve_under_root(&root, path)?, *size, hash) as u8))
+            .par_iter()
+            .map(|(path, size, hash)| Ok(has_content(&resolve_under_canonical(&root, path)?, *size, hash) as u8))
             .collect::<Result<Vec<u8>, TransferError>>()
     });
     match with_keepalive(s, async { Ok(check.await) }).await? {
         Ok(flags) => Ok(Ok(write_frame(s, frame::MANIFEST_RESULT, &flags).await?)),
+        Err(e) => Ok(Err(e)),
+    }
+}
+
+async fn serve_quick_check(state: &Arc<State>, s: &mut BoxStream, request: &[u8]) -> Served {
+    let mut d = Decoder(request);
+    let mut entries = Vec::new();
+    while !d.is_empty() {
+        entries.push((d.str()?.to_string(), SourceId { size: d.u64()?, mtime_ns: d.u64()? as i64 }));
+    }
+    let state = state.clone();
+    let check = blocking(move || {
+        entries
+            .par_iter()
+            .with_min_len(64)
+            .map(|(path, source)| {
+                match QuickCheck::new(*source, &resolve_under_canonical(&state.root, path)?) {
+                    // Would tell a client that may not read something about the file.
+                    QuickCheck::Unclear if !state.access.read => Ok(QuickCheck::Needed as u8),
+                    c => Ok(c as u8),
+                }
+            })
+            .collect::<Result<Vec<u8>, TransferError>>()
+    });
+    match with_keepalive(s, async { Ok(check.await) }).await? {
+        Ok(r) => Ok(Ok(write_frame(s, frame::QUICK_CHECK_RESULT, &r).await?)),
         Err(e) => Ok(Err(e)),
     }
 }
@@ -509,10 +613,12 @@ async fn serve_list(state: &Arc<State>, s: &mut BoxStream, request: &[u8]) -> Se
     let root = state.root.clone();
     let walk = tokio::spawn(blocking(move || {
         let is_root = name.split('/').all(|c| c.is_empty() || c == ".");
-        let path = if is_root { root } else { resolve_under_root(&root, &name)? };
+        let path = if is_root { root } else { resolve_under_canonical(&root, &name)? };
         let meta = std::fs::metadata(&path).map_err(|_| TransferError::FileNotFound(name.into()))?;
         if meta.is_file() {
-            let _ = tx.blocking_send(Encoder::default().str("").u8(0).u64(meta.len()).0);
+            let _ = tx.blocking_send(
+                Encoder::default().str("").u8(0).u64(meta.len()).u64(SourceId::of(&meta).mtime_ns as u64).0,
+            );
             return Ok(0);
         }
         let depth = if recursive { usize::MAX } else { 1 };
@@ -528,10 +634,11 @@ async fn serve_list(state: &Arc<State>, s: &mut BoxStream, request: &[u8]) -> Se
                 continue;
             }
             let rel = entry.path().strip_prefix(&path).ok().and_then(crate::remote::to_remote);
-            let size = if ty.is_dir() { Some(0) } else { entry.metadata().ok().map(|m| m.len()) };
-            match (rel, size) {
-                (Some(rel), Some(size)) if rel.len() <= MAX_PATH_LEN && (ty.is_file() || ty.is_dir()) => {
-                    batch = batch.str(&rel).u8(ty.is_dir() as u8).u64(size);
+            let none = SourceId { size: 0, mtime_ns: 0 };
+            let id = if ty.is_dir() { Some(none) } else { entry.metadata().ok().map(|m| SourceId::of(&m)) };
+            match (rel, id) {
+                (Some(rel), Some(id)) if rel.len() <= MAX_PATH_LEN && (ty.is_file() || ty.is_dir()) => {
+                    batch = batch.str(&rel).u8(ty.is_dir() as u8).u64(id.size).u64(id.mtime_ns as u64);
                 }
                 _ => skipped += 1,
             }
@@ -561,21 +668,33 @@ async fn serve_push(state: &Arc<State>, s: &mut BoxStream, request: &[u8], ip: I
 
     enum Prepared {
         Have,
+        Compare,
         Need { file: File, existed: bool, old: Option<(File, u64)>, dest: PathBuf, reservation: Reservation },
     }
     let prepare = {
         let (state, name) = (state.clone(), name.clone());
         blocking(move || {
-            let dest = resolve_under_root(&state.root, &name)?;
+            let dest = resolve_under_canonical(&state.root, &name)?;
             state.check_push_policy(&dest, size)?;
-            if flags & PUSH_CHECK != 0 && has_content(&dest, size, &hash) {
+            if flags & COMPARE_HASH != 0 && has_content(&dest, size, &hash) {
                 return Ok(Prepared::Have);
+            }
+            if flags & COMPARE_QUICK != 0 {
+                match QuickCheck::new(SourceId { size, mtime_ns }, &dest) {
+                    QuickCheck::UpToDate if flags & COMPARE_CONTENT == 0 => return Ok(Prepared::Have),
+                    QuickCheck::Needed => {}
+                    _ if state.access.read => return Ok(Prepared::Compare),
+                    _ => {}
+                }
             }
             let reservation = state.reserve(&dest)?;
             std::fs::create_dir_all(dest.parent().unwrap_or(&state.root))?;
             // The older version of the file, if any. Its signature is information about it.
-            let old = File::open(&dest).ok().filter(|_| state.access.read);
-            let old = old.and_then(|f| f.metadata().ok().filter(|m| m.is_file()).map(|m| (f, m.len())));
+            let old = std::fs::metadata(&dest).ok().filter(|m| {
+                state.access.read && flags & WANT_SIGNATURE != 0 && m.is_file() && delta::is_worthwhile(m.len(), size)
+            });
+            let old = old.and_then(|_| File::open(&dest).ok());
+            let old = old.and_then(|f| f.metadata().ok().map(|m| (f, m.len())));
             let (file, existed) = open_part(&part_path(&dest), size)?;
             Ok(Prepared::Need { file, existed, old, dest, reservation })
         })
@@ -586,6 +705,7 @@ async fn serve_push(state: &Arc<State>, s: &mut BoxStream, request: &[u8], ip: I
             info!(%ip, file = ?name, "unchanged");
             return Ok(Ok(write_frame(s, frame::PUSH_SKIP, &[]).await?));
         }
+        Ok(Prepared::Compare) => return Ok(Ok(write_frame(s, frame::PUSH_COMPARE, &[]).await?)),
         Ok(Prepared::Need { file, existed, old, dest, reservation }) => (file, existed, old, dest, reservation),
     };
 
@@ -593,45 +713,61 @@ async fn serve_push(state: &Arc<State>, s: &mut BoxStream, request: &[u8], ip: I
     let old_size = old.as_ref().map_or(0, |(_, size)| *size);
     let old = old.map(|(f, _)| Arc::new(f));
     let mut copied_to = 0;
+    let mut copying = JoinSet::new();
     let ready = Encoder::default().raw(&reg.id).u8(existed as u8).u64(old_size);
     write_frame(s, frame::PUSH_READY, &ready.0).await?;
-    let mut bufs = Buffers::default();
+    if let Some(old) = old.clone() {
+        send_signature(s, old, old_size).await?;
+    }
+    let mut incoming = Incoming::default();
     let expected: Hash = loop {
         let (ty, len) = read_header(s).await?.ok_or_else(|| proto(format!("client left while sending {name:?}")))?;
         match ty {
-            frame::DATA => receive_into(&reg.transfer, s, len, &mut bufs).await?,
+            frame::DATA => receive_into(&reg.transfer, s, len, &mut incoming).await?,
             frame::VERIFY => {
                 let ranges = decode_ranges(&read_payload(s, len).await?, size)?;
-                let file = reg.transfer.file.clone();
+                let t = reg.transfer.clone();
                 let verify = blocking(move || {
-                    ranges.iter().map(|(r, h)| Ok((hash_range(&file, r.start, r.end)? == *h) as u8)).collect()
+                    let check = |(range, hash): &(FileRange, Hash)| {
+                        let i = t.planned(*range).ok_or_else(|| proto("not a range of this file"))?;
+                        t.verify_early(i)?;
+                        Ok((t.hashes.lock().unwrap()[&i].1 == *hash) as u8)
+                    };
+                    ranges.par_iter().map(check).collect()
                 });
                 let ok: Vec<u8> = with_keepalive(s, verify).await?;
                 write_frame(s, frame::VERIFY_RESULT, &ok).await?;
-            }
-            frame::SIGN => {
-                let old = old.clone().ok_or_else(|| proto("no older version"))?;
-                serve_sign(s, old, old_size, len).await?;
             }
             frame::COPY => {
                 let old = old.clone().ok_or_else(|| proto("no older version"))?;
                 let copies = delta::decode_copies(&read_payload(s, len).await?, &mut copied_to, size, old_size)?;
                 let t = reg.transfer.clone();
-                let copy = blocking(move || delta::copy_ranges(&old, &copies, |data, offset| t.write(data, offset)));
-                with_keepalive(s, copy).await?;
-                write_frame(s, frame::COPY_OK, &[]).await?;
+                copying.spawn(blocking(move || {
+                    delta::copy_all(&copies, |c| {
+                        t.modify(FileRange::new(c.dst, c.dst + c.len), |f| copy_at(&old, c.src, f, c.dst, c.len))
+                    })
+                }));
             }
             frame::FINISH => break Decoder(&read_payload(s, len).await?).array()?,
             _ => return Err(proto(format!("unexpected message {ty} during push"))),
         }
     };
 
+    let copied = async {
+        while let Some(result) = copying.join_next().await {
+            result.map_err(|e| TransferError::Io(std::io::Error::other(e)))??;
+        }
+        Ok(())
+    };
+    with_keepalive(s, copied).await?;
+
     let transfer = reg.transfer.clone();
     let finalize = blocking(move || {
         // From here on nothing can modify the file we are about to verify and publish.
         *transfer.sealed.write().unwrap() = true;
-        transfer.file.sync_all()?;
-        let ok = hash_range(&transfer.file, 0, size)? == expected;
+        let (hash, synced) = rayon::join(|| transfer.hash(), || transfer.file.sync_all());
+        synced?;
+        let ok = hash? == expected;
         if ok {
             apply_metadata(&transfer.file, mtime_ns, mode);
             std::fs::rename(part_path(&dest), &dest)?;
@@ -653,60 +789,156 @@ async fn serve_push(state: &Arc<State>, s: &mut BoxStream, request: &[u8], ip: I
     Ok(Ok(()))
 }
 
-async fn serve_sign(s: &mut BoxStream, file: Arc<File>, size: u64, len: usize) -> Result<(), TransferError> {
-    let average = delta::decode_sign(&read_payload(s, len).await?, size)?;
-    let chunks = with_keepalive(s, blocking(move || delta::chunk_file(&file, size, average))).await?;
-    for part in delta::encode_signature(&chunks) {
+/// Returns the hash of the file.
+async fn send_signature(s: &mut BoxStream, file: Arc<File>, size: u64) -> Result<Hash, TransferError> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let sign = tokio::spawn(blocking(move || {
+        delta::sign(&file, size, |part| tx.blocking_send(part).map_err(|_| proto("the client is gone")))
+    }));
+    while let Some(part) = with_keepalive(s, async { Ok(rx.recv().await) }).await? {
         write_frame(s, frame::SIGNATURE, &part).await?;
     }
-    write_frame(s, frame::SIGNATURE_END, &[]).await
+    sign.await.map_err(|e| TransferError::Io(std::io::Error::other(e)))?
 }
 
-async fn serve_put(state: &Arc<State>, s: &mut BoxStream, request: &[u8], ip: IpAddr) -> Served {
-    let mut d = Decoder(request);
-    let name = d.str()?.to_string();
-    let content = Content::decode(d)?;
-    let size = content.data.len() as u64;
-    let store = {
-        let (state, name) = (state.clone(), name.clone());
-        blocking(move || {
-            let dest = resolve_under_root(&state.root, &name)?;
-            state.check_push_policy(&dest, size)?;
-            let _reservation = state.reserve(&dest)?;
-            content.store(&dest)
-        })
-    };
-    if let Err(e) = with_keepalive(s, async { Ok(store.await) }).await? {
-        return Ok(Err(e));
-    }
-    write_frame(s, frame::PUT_OK, &[]).await?;
-    info!(%ip, file = ?name, size, "received");
-    Ok(Ok(()))
+/// Small files that are served together: the client announced that more would follow.
+#[derive(Default)]
+struct Batch {
+    puts: Vec<(String, Content)>,
+    gets: Vec<String>,
+    bytes: usize,
+    complete: bool,
 }
 
-async fn serve_get(state: &Arc<State>, s: &mut BoxStream, request: &[u8], ip: IpAddr) -> Served {
-    let mut d = Decoder(request);
-    let name = d.str()?.to_string();
-    d.finish()?;
-    let read = {
-        let (state, name) = (state.clone(), name.clone());
-        blocking(move || {
-            let path = resolve_under_root(&state.root, &name)?;
-            require_file(&path, &name)?;
-            Content::read(&path)
-        })
-    };
-    match with_keepalive(s, async { Ok(read.await) }).await? {
-        Ok(Some(content)) => {
-            let mut reply = Vec::new();
-            append_frame(&mut reply, frame::GET_FILE, &content.encode(Encoder::default()))?;
-            write_all_timed(s, &reply).await?;
-            info!(%ip, file = ?name, size = content.data.len(), "served");
+impl Batch {
+    fn add(&mut self, ty: u8, request: &[u8]) -> Result<(), TransferError> {
+        let mut d = Decoder(request);
+        self.complete = d.u8()? != MORE;
+        let name = d.str()?.to_string();
+        self.bytes += request.len();
+        if ty == frame::PUT {
+            self.puts.push((name, Content::decode(d)?));
+        } else {
+            d.finish()?;
+            self.gets.push(name);
         }
-        Ok(None) => write_frame(s, frame::GET_TOO_LARGE, &[]).await?,
-        Err(e) => return Ok(Err(e)),
+        // Answers have to come in the order of the requests.
+        if self.puts.is_empty() || self.gets.is_empty() {
+            Ok(())
+        } else {
+            Err(proto("sending and fetching cannot be mixed in one batch"))
+        }
     }
-    Ok(Ok(()))
+
+    fn is_due(&self) -> bool {
+        self.complete || self.bytes >= MAX_BATCH_BYTES || self.puts.len() + self.gets.len() >= MAX_BATCH_FILES
+    }
+
+    async fn serve(&mut self, state: &Arc<State>, s: &mut BoxStream, ip: IpAddr) -> Result<(), TransferError> {
+        let batch = std::mem::take(self);
+        if !batch.puts.is_empty() {
+            serve_puts(state, s, batch.puts, ip).await?;
+        }
+        if !batch.gets.is_empty() {
+            serve_gets(state, s, batch.gets, ip).await?;
+        }
+        Ok(())
+    }
+}
+
+fn append_refusal(reply: &mut Vec<u8>, ip: IpAddr, e: TransferError) -> Result<(), TransferError> {
+    warn!(%ip, "request refused: {e}");
+    append_frame(reply, frame::ERROR, error_message(&public_error(e)).as_bytes())
+}
+
+async fn serve_puts(
+    state: &Arc<State>,
+    s: &mut BoxStream,
+    puts: Vec<(String, Content)>,
+    ip: IpAddr,
+) -> Result<(), TransferError> {
+    let state = state.clone();
+    let store = blocking(move || {
+        let mut names = Vec::new();
+        let mut reservations = Vec::new();
+        let mut accepted = Vec::new();
+        for (name, content) in puts {
+            let size = content.data.len() as u64;
+            let accept = || {
+                if !state.access.write {
+                    return Err(read_only());
+                }
+                let dest = resolve_under_canonical(&state.root, &name)?;
+                state.check_push_policy(&dest, size)?;
+                Ok((state.reserve(&dest)?, dest))
+            };
+            let refused = match accept() {
+                Ok((reservation, dest)) => {
+                    reservations.push(reservation);
+                    accepted.push((content, dest));
+                    None
+                }
+                Err(e) => Some(e),
+            };
+            names.push((name, size, refused));
+        }
+        let mut stored = store_all(accepted).into_iter();
+        let result = |(name, size, refused)| match refused {
+            Some(e) => (name, size, Err(e)),
+            None => (name, size, stored.next().expect("one for each accepted")),
+        };
+        Ok(names.into_iter().map(result).collect::<Vec<_>>())
+    });
+    let mut reply = Vec::new();
+    for (name, size, result) in with_keepalive(s, store).await? {
+        match result {
+            Ok(()) => {
+                info!(%ip, file = ?name, size, "received");
+                append_frame(&mut reply, frame::PUT_OK, &[])?;
+            }
+            Err(e) => append_refusal(&mut reply, ip, e)?,
+        }
+    }
+    write_all_timed(s, &reply).await
+}
+
+async fn serve_gets(
+    state: &Arc<State>,
+    s: &mut BoxStream,
+    names: Vec<String>,
+    ip: IpAddr,
+) -> Result<(), TransferError> {
+    let mut names = names.into_iter();
+    while !names.as_slice().is_empty() {
+        let state = state.clone();
+        let read = blocking(move || {
+            let mut reply = Vec::new();
+            while reply.len() < MAX_BATCH_BYTES {
+                let Some(name) = names.next() else { break };
+                let read = || {
+                    if !state.access.read {
+                        return Err(write_only());
+                    }
+                    let path = resolve_under_canonical(&state.root, &name)?;
+                    require_file(&path, &name)?;
+                    Content::read(&path)
+                };
+                match read() {
+                    Ok(Some(content)) => {
+                        append_frame(&mut reply, frame::GET_FILE, &content.encode(Encoder::default()))?;
+                        info!(%ip, file = ?name, size = content.data.len(), "served");
+                    }
+                    Ok(None) => append_frame(&mut reply, frame::GET_TOO_LARGE, &[])?,
+                    Err(e) => append_refusal(&mut reply, ip, e)?,
+                }
+            }
+            Ok((reply, names))
+        });
+        let (reply, rest) = with_keepalive(s, read).await?;
+        names = rest;
+        write_all_timed(s, &reply).await?;
+    }
+    Ok(())
 }
 
 /// Checked before opening, since opening a FIFO would block.
@@ -720,61 +952,103 @@ fn require_file(path: &Path, name: &str) -> Result<(), TransferError> {
 async fn serve_pull(state: &Arc<State>, s: &mut BoxStream, request: &[u8], ip: IpAddr) -> Served {
     let mut d = Decoder(request);
     let (name, flags) = (d.str()?.to_string(), d.u8()?);
-    let (have_size, have_hash) = (d.u64()?, d.array::<32>()?);
+    let have = SourceId { size: d.u64()?, mtime_ns: d.u64()? as i64 };
+    let have_hash = d.array::<32>()?;
     d.finish()?;
+    enum Prepared {
+        Have,
+        Compare,
+        Send(File, SourceId, u16, bool),
+    }
     let open = {
         let (state, name) = (state.clone(), name.clone());
         blocking(move || {
-            let path = resolve_under_root(&state.root, &name)?;
+            let path = resolve_under_canonical(&state.root, &name)?;
             require_file(&path, &name)?;
-            if flags & PULL_CHECK != 0 && has_content(&path, have_size, &have_hash) {
-                return Ok(None);
+            if flags & COMPARE_HASH != 0 && has_content(&path, have.size, &have_hash) {
+                return Ok(Prepared::Have);
             }
             let file = File::open(&path)?;
             let meta = file.metadata()?;
-            Ok(Some((file, SourceId::of(&meta), mode_of(&meta), crate::utils::is_file_compressible(&path))))
+            let source = SourceId::of(&meta);
+            if flags & COMPARE_QUICK != 0 && source.size == have.size {
+                let same = source.mtime_ns != 0 && source == have && flags & COMPARE_CONTENT == 0;
+                return Ok(if same { Prepared::Have } else { Prepared::Compare });
+            }
+            Ok(Prepared::Send(file, source, mode_of(&meta), crate::utils::is_file_compressible(&path)))
         })
     };
     let (file, source, mode, compressible) = match with_keepalive(s, async { Ok(open.await) }).await? {
-        Ok(Some(v)) => v,
-        Ok(None) => return Ok(Ok(write_frame(s, frame::PULL_SKIP, &[]).await?)),
+        Ok(Prepared::Send(file, source, mode, compressible)) => (file, source, mode, compressible),
+        Ok(Prepared::Have) => return Ok(Ok(write_frame(s, frame::PULL_SKIP, &[]).await?)),
+        Ok(Prepared::Compare) => return Ok(Ok(write_frame(s, frame::PULL_COMPARE, &[]).await?)),
         Err(e) => return Ok(Err(e)),
     };
-    let compress = flags & PULL_COMPRESS != 0;
+    let compress = flags & ALLOW_COMPRESSION != 0;
     let opts = SendOptions::new(state.chunk_size, compress && state.compress && compressible);
     let reg = state.register(Transfer::new(Kind::Pull(opts), file, source.size))?;
-    let hash_task = {
-        let transfer = reg.transfer.clone();
-        // Runs alongside the transfer, so that the client need not wait for it up front.
-        tokio::spawn(blocking(move || hash_range(&transfer.file, 0, transfer.size)))
-    };
-    let info = Encoder::default().raw(&reg.id).u64(source.size).u64(source.mtime_ns as u64).u16(mode);
+    let sign = flags & WANT_SIGNATURE != 0 && delta::is_worthwhile(have.size, source.size);
+    let info = Encoder::default().raw(&reg.id).u64(source.size).u64(source.mtime_ns as u64).u16(mode).u8(sign as u8);
     write_frame(s, frame::PULL_INFO, &info.0).await?;
+    let mut hash = None;
+    if sign {
+        hash = Some(send_signature(s, reg.transfer.file.clone(), source.size).await?);
+    }
     loop {
         let (ty, len) = read_header(s).await?.ok_or_else(|| proto(format!("client left while pulling {name:?}")))?;
         match ty {
             frame::REQUEST => serve_request(&reg.transfer, opts, s, len).await?,
-            frame::SIGN => serve_sign(s, reg.transfer.file.clone(), source.size, len).await?,
             frame::PULL_DONE if len == 0 => break,
             _ => return Err(proto(format!("unexpected message {ty} during pull"))),
         }
     }
-    let hash =
-        with_keepalive(s, async { hash_task.await.map_err(|e| TransferError::Io(std::io::Error::other(e)))? }).await?;
+    let transfer = reg.transfer.clone();
+    let hash = blocking(move || match hash {
+        // Otherwise, what was sent may stem from different versions.
+        _ if SourceId::of(&transfer.file.metadata()?) != source => hash_open_file(&transfer.file, source.size),
+        Some(hash) => Ok(hash),
+        None => transfer.hash(),
+    });
+    let hash = with_keepalive(s, hash).await?;
     drop(reg);
     write_frame(s, frame::PULL_DONE, &hash).await?;
     info!(%ip, file = ?name, size = source.size, "served");
     Ok(Ok(()))
 }
 
+/// State of a stream that carries file data to the server.
+struct Incoming {
+    buffers: Buffers,
+    /// Received without interruption up to now.
+    run: FileRange,
+}
+
+impl Default for Incoming {
+    fn default() -> Self {
+        Self { buffers: Buffers::default(), run: FileRange::new(0, 0) }
+    }
+}
+
 async fn receive_into(
     transfer: &Arc<Transfer>,
     s: &mut BoxStream,
     len: usize,
-    bufs: &mut Buffers,
+    incoming: &mut Incoming,
 ) -> Result<(), TransferError> {
     let t = transfer.clone();
-    receive_chunk(s, len, FileRange::new(0, transfer.size), bufs, move |data, offset| t.write(data, offset)).await?;
+    let run = incoming.run;
+    let write = move |data: &[u8], offset| {
+        t.write(data, offset)?;
+        let end = offset + data.len() as u64;
+        let run = FileRange::new(if offset == run.end { run.start } else { offset }, end);
+        let i = t.step_of(end - 1);
+        if t.plan[i].end == end && t.plan[i].start >= run.start {
+            t.verify_early(i)?;
+        }
+        Ok(run)
+    };
+    let (_, run) = receive_chunk(s, len, FileRange::new(0, transfer.size), &mut incoming.buffers, write).await?;
+    incoming.run = run;
     Ok(())
 }
 
@@ -786,7 +1060,12 @@ async fn serve_request(
 ) -> Result<(), TransferError> {
     let payload = read_payload(s, len).await?;
     let range = Decoder(&payload).range(transfer.size)?;
-    send_range(s, &transfer.file, range, opts, |_| {}).await?;
+    let planned = transfer.planned(range);
+    let hasher = planned.map(|_| PartHasher::new(range, transfer.size));
+    let hash = send_range(s, &transfer.file, range, opts, hasher, |_| {}).await?;
+    if let (Some(i), Some(hash)) = (planned, hash) {
+        transfer.hashes.lock().unwrap().insert(i, (0, hash));
+    }
     Ok(())
 }
 
@@ -809,11 +1088,11 @@ async fn serve_data(state: &Arc<State>, s: &mut BoxStream, id: [u8; 16]) -> Resu
         return Err(proto("too many data streams"));
     }
 
-    let mut bufs = Buffers::default();
+    let mut incoming = Incoming::default();
     let serve = async {
         while let Some((ty, len)) = read_header(s).await? {
             match (ty, &transfer.kind) {
-                (frame::DATA, Kind::Push) => receive_into(&transfer, s, len, &mut bufs).await?,
+                (frame::DATA, Kind::Push) => receive_into(&transfer, s, len, &mut incoming).await?,
                 (frame::REQUEST, Kind::Pull(opts)) => serve_request(&transfer, *opts, s, len).await?,
                 (frame::END, Kind::Push) if len == 0 => return write_frame(s, frame::END, &[]).await,
                 (frame::END, Kind::Pull(_)) if len == 0 => return Ok(()),
@@ -844,6 +1123,19 @@ mod tests {
         drop(s1);
         assert!(l.acquire(b).is_some());
         assert!(l.held.lock().unwrap().len() <= 2);
+    }
+
+    #[tokio::test]
+    async fn background_work_ends_with_the_transfer() {
+        let d = tempfile::tempdir().unwrap();
+        let mut opts = ServerOptions::new(d.path().join("root"), "a sufficiently long token", d.path().join("state"));
+        opts.listen = "127.0.0.1:0".parse().unwrap();
+        let state = Server::bind(opts).unwrap().state;
+        let reg = state.register(Transfer::new(Kind::Push, tempfile::tempfile().unwrap(), 4)).unwrap();
+        let transfer = reg.transfer.clone();
+        transfer.write(b"ab", 0).unwrap();
+        drop(reg);
+        assert!(transfer.write(b"cd", 2).is_err());
     }
 
     #[test]

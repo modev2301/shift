@@ -22,11 +22,12 @@ $ shift -r nas.local:/photos ./restored
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/benchmark-dark.svg">
-  <img alt="Seconds to upload over an emulated WAN. One 64 MiB file: shift 3.6, shift without BBR 11.5, scp 34.5, rclone 37.6, rsync 39.4. 1,000 files of 16 KiB: shift 1.2, shift without BBR 1.7, rsync 5.2, rclone 88.2, scp 170." src="docs/img/benchmark-light.svg">
+  <img alt="Seconds over an emulated WAN: shift, rsync with BBR, rsync with default settings. One new 64 MiB file: 3.6, 4.8, 45. 1,000 new files of 16 KiB: 1.3, 2.1, 3.5. An edited 512 MiB file: 0.8, 1.6, 1.5. 2,000 unchanged files: 0.3, 0.9, 1.0." src="docs/img/benchmark-light.svg">
 </picture>
 
-<sub>Encrypted uploads over an emulated link: 40 ms round trip, 0.1% packet loss, 200 Mbit/s.
-[Method, all numbers and caveats](docs/BENCHMARKS.md).</sub>
+<sub>Encrypted uploads over an emulated link: 40 ms round trip, 0.1% packet loss, 200 Mbit/s. Shift
+asks Linux for BBR congestion control. rsync gets it only if the system is configured that way, so
+both are shown. [Method, more tools, all numbers and caveats](docs/BENCHMARKS.md).</sub>
 
 ## Why shift
 
@@ -36,8 +37,8 @@ $ shift -r nas.local:/photos ./restored
   again. Data that already arrived is verified, not sent again.
 - **Never leaves a half-written file.** Each file is checked with BLAKE3 on the receiving disk and
   only then given its name.
-- **Sends only what changed.** Identical files are skipped, and of an edited file only the changed
-  parts are sent, even if data was inserted or moved.
+- **Sends only what changed.** Files that are up to date are skipped, thousands in a fraction of a
+  second. Of an edited file only the changed parts are sent, even if data was inserted or moved.
 - **Always encrypted, nothing to set up.** TLS 1.3 with a post-quantum key exchange is the default.
   There are no certificates to manage: the token itself exposes an interceptor.
 - **One port, one binary.** No SSH accounts, no port ranges, no runtime
@@ -99,6 +100,9 @@ $ shift backup.tar server.example.com:/
 | Use another port, or IPv6 | `shift a.iso host:9000:/` or `shift a.iso '[2001:db8::1]:/'` |
 | Use a token without `login` | set `SHIFT_AUTH_TOKEN` |
 
+A file is up to date if its size and modification time are the same on both sides. If only the size
+is, shift compares the content. This is what rsync does, too; `--checksum` always compares.
+
 Paths are relative to the directory the server serves; nothing outside it can be reached.
 Modification times and permissions are kept, except that received files are never writable by group
 or others. Symlinks and empty directories are not copied.
@@ -116,7 +120,8 @@ The exit status is 0 only if every file made it. For scripts, `--json` prints on
 |---|---|
 | `-r`, `--recursive` | Copy directories |
 | `--force` | Transfer files even if the other side already has identical ones |
-| `--delta`, `-W`, `--whole-file` | Always, or never, send only the changed parts of files. By default shift does if the round trip takes 2 ms or more; on faster networks, sending everything is quicker |
+| `--checksum` | Compare the content of files even if size and modification time are the same |
+| `-W`, `--whole-file` | Send changed files in full |
 | `--streams N` | Fix the number of parallel streams (default: adapts to the link) |
 | `--stats` | Statistics for each file |
 | `--json` | One JSON object per file on stdout |
@@ -192,13 +197,15 @@ flowchart LR
 
 Streams take ranges from a shared queue, so a slow or broken stream holds up only what it was
 carrying, and that is handed to another. Shift adds streams for as long as that raises throughput.
-Files up to 512 KiB skip all this and travel inside the request.
+Each range is hashed once on either side, and those hashes combine into that of the file. Files up
+to 512 KiB skip all this and travel inside the request.
 
 [docs/PROTOCOL.md](docs/PROTOCOL.md) describes the protocol in full.
 
 ### When to use something else
 
-- **rsync**, for deletions, symlinks, ownership and other metadata, or if all you have is SSH.
+- **rsync**, for deletions, symlinks, ownership and other metadata, or if all you have is SSH. It
+  also uses less CPU time to update large files that hardly changed.
 - **rclone**, for cloud storage.
 
 ## As a library

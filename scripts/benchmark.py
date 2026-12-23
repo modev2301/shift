@@ -7,7 +7,7 @@
     sudo scripts/benchmark.py --size-mib 100 --delay-ms 20 --loss 0.001 --mbit 200
     scripts/benchmark.py --size-mib 1024 --edited                       # update an older version
 
-Files live in /dev/shm, so storage is not measured, and contain random data, so compression does
+Files live in /dev/shm unless --dir says otherwise, so storage is not measured, and contain random data, so compression does
 not help anyone. CPU is user+system seconds of client and server together. RSS is the peak of the
 largest single process on either side. WAN mode needs root; it uses `tc netem`, or
 scripts/wan_emulator.py where the kernel lacks it. Tools that are not installed are skipped.
@@ -80,12 +80,15 @@ class Bench:
         self.host = IPS[1] if self.wan else "127.0.0.1"
         self.client_ns = ["ip", "netns", "exec", NS[0]] if self.wan else []
         self.server_ns = ["ip", "netns", "exec", NS[1]] if self.wan else []
-        self.dst = work / "dst"
-        self.src = work / ("src" if args.files else "src.bin")
-        # A directory is copied into dst, a file to a fixed name.
-        self.out = self.dst / ("src" if args.files else "out.bin")
+        self.remote, self.local = work / "remote", work / "local"
+        origin, self.dst = (self.remote, self.local) if args.download else (self.local, self.remote)
+        self.name = "src" if args.files else "src.bin"
+        # Copied to a directory, keeping its name.
+        self.src, self.out = origin / self.name, self.dst / self.name
+        self.old = work / "old.bin"
         self.total = args.files * args.file_kib * 1024 if args.files else args.size_mib << 20
-        self.dst.mkdir()
+        self.remote.mkdir()
+        self.local.mkdir()
 
     def spawn(self, cmd, ns, **kw):
         kw.setdefault("stdout", subprocess.DEVNULL)
@@ -133,34 +136,42 @@ class Bench:
     def start_shift(self):
         w = self.work
         binary = Path(self.args.shift).resolve()
-        (w / "config.toml").write_text(f"[server]\nport = 2300\noutput_directory = '{self.dst}'\n[security]\nauth_token = 'benchmark-token-benchmark'\nallow_plaintext = true\n")
+        (w / "config.toml").write_text(f"[server]\nport = 2300\noutput_directory = '{self.remote}'\n[security]\nauth_token = 'benchmark-token-benchmark'\nallow_plaintext = true\n")
         self.env = {**os.environ, "HOME": str(w)}
         self.spawn([binary, "tls-keygen", w / "certs", "--san", self.host], []).wait()
         plain = self.spawn([binary, "server", "-c", w / "config.toml"], self.server_ns, env=self.env)
         (w / "tls.toml").write_text((w / "config.toml").read_text().replace("2300", "2301"))
         tls = self.spawn([binary, "server", "-c", w / "tls.toml", "--tls-dir", w / "certs"], self.server_ns, env=self.env)
-        base = [binary, "-c", w / "config.toml", "--force", "--json", *(["--delta"] if self.args.delta else []), *(["-r"] if self.args.files else [])]
-        to = "/" if self.args.files else "/out.bin"
+        base = [binary, "-c", w / "config.toml", "--json", *(["-r"] if self.args.files else [])]
+
+        def paths(port):
+            if self.args.download:
+                return [f"{self.host}:{port}:/{self.name}", f"{self.dst}/"]
+            return [self.src, f"{self.host}:{port}:/"]
+
         secure = [*base, "--tls-dir", w / "certs"]
         return [
-            ("shift (plaintext)", [*base, "--plaintext", self.src, f"{self.host}:2300:{to}"], plain),
-            ("shift --tls", [*secure, self.src, f"{self.host}:2301:{to}"], tls),
+            ("shift (plaintext)", [*base, "--plaintext", *paths(2300)], plain),
+            ("shift --tls", [*secure, *paths(2301)], tls),
         ]
 
     def tools(self):
         out = self.start_shift()
         user = getpass.getuser()
-        dest = self.dst if self.args.files else self.out
-        r = ["-r"] if self.args.files else []
+        a, r = self.args, ["-r"] if self.args.files else []
+        ends = [self.src, f"{self.dst}/"]
+        ends[0 if a.download else 1] = f"{user}@{self.host}:{ends[0 if a.download else 1]}"
         if shutil.which("scp") and (shutil.which("sshd") or Path("/usr/sbin/sshd").exists()):
             sshd = self.start_sshd()
             opts = f"-i {self.work}/user -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
-            out.append(("scp", ["scp", *r, "-q", "-P", "2222", *opts.split(), self.src, f"{user}@{self.host}:{dest}"], sshd))
+            out.append(("scp", ["scp", *r, "-q", "-P", "2222", *opts.split(), *ends], sshd))
             if shutil.which("rsync"):
-                out.append(("rsync (ssh)", ["rsync", *r, *(["--no-whole-file"] if self.args.edited else ["-W"]), "-e", f"ssh -p 2222 {opts}", self.src, f"{user}@{self.host}:{dest}"], sshd))
+                out.append(("rsync (ssh)", ["rsync", "-t", *r, *(["--no-whole-file"] if a.edited else ["-W"]), "-e", f"ssh -p 2222 {opts}", *ends], sshd))
             if shutil.which("rclone"):
-                remote = f":sftp,host={self.host},port=2222,user={user},key_file={self.work}/user,shell_type=unix:{self.out}"
-                out.append(("rclone (sftp)", ["rclone", "copy" if r else "copyto", "--config", "/dev/null", "--ignore-times", self.src, remote], sshd))
+                sftp = f":sftp,host={self.host},port=2222,user={user},key_file={self.work}/user,shell_type=unix:"
+                ends = [self.src, self.out]
+                ends[0 if a.download else 1] = f"{sftp}{ends[0 if a.download else 1]}"
+                out.append(("rclone (sftp)", ["rclone", "copy" if r else "copyto", "--config", "/dev/null", *ends], sshd))
         return out
 
     def received(self):
@@ -168,7 +179,6 @@ class Bench:
         return sum(f.stat().st_size for f in files)
 
     def edit(self):
-        self.old = self.work / "old.bin"
         self.src.rename(self.old)
         # In small pieces: children would inherit this process's peak memory use.
         with open(self.old, "rb") as old, open(self.src, "wb") as new:
@@ -186,6 +196,10 @@ class Bench:
             shutil.rmtree(old) if old.is_dir() else old.unlink()
         if self.args.edited:
             shutil.copy(self.old, self.out)
+        if self.args.unchanged:
+            sh("cp", "-pr", self.src, self.dst)
+        if self.args.dir != "/dev/shm":
+            os.sync()  # do not pay for the previous run's data
         before = cpu_seconds(server.pid)
         start = time.monotonic()
         p = subprocess.Popen([str(c) for c in [*self.client_ns, *cmd]], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -222,9 +236,10 @@ class Bench:
             what = f"{a.size_mib} MiB"
             if a.edited:
                 self.edit()
-                what += " with about 10 changed bytes and 100 kB inserted, replacing the older version,"
+                what += " with about 10 changed bytes and 100 kB inserted, replacing the older version"
         link = f"{a.delay_ms} ms one-way delay, {a.loss:.2%} loss, {a.mbit} Mbit/s ({self.setup_link()}), TCP {a.cc}" if self.wan else "loopback"
-        print(f"{what} of random data, {link}, {os.cpu_count()} CPUs, median of {a.runs}\n")
+        what += " (unchanged)" if a.unchanged else ""
+        print(f"{'download' if a.download else 'upload'}: {what} of random data, {link}, {os.cpu_count()} CPUs, median of {a.runs}\n")
         print("| Tool | MiB/s | seconds | CPU s | peak RSS MiB |\n|---|---:|---:|---:|---:|")
         if self.wan:
             self.set_congestion_control()
@@ -261,7 +276,9 @@ def main():
     p.add_argument("--files", type=int, default=0, help="copy a directory of this many files instead of one file")
     p.add_argument("--file-kib", type=int, default=16)
     p.add_argument("--edited", action="store_true", help="the destination has a slightly different version already")
-    p.add_argument("--delta", action="store_true", help="pass --delta to shift")
+    p.add_argument("--unchanged", action="store_true", help="the destination is up to date already")
+    p.add_argument("--download", action="store_true", help="copy from the server instead of to it")
+    p.add_argument("--dir", default="/dev/shm", help="where to put the files; a directory on disk includes the cost of storage")
     p.add_argument("--runs", type=int, default=3)
     p.add_argument("--delay-ms", type=float, help="one-way delay; enables WAN mode")
     p.add_argument("--loss", type=float, default=0.001, help="fraction of packets lost, each way")
@@ -269,7 +286,7 @@ def main():
     p.add_argument("--cc", default="cubic", help="TCP congestion control in WAN mode (Linux default: cubic)")
     p.add_argument("--only", help="run only the tools whose name contains this")
     args = p.parse_args()
-    with tempfile.TemporaryDirectory(dir="/dev/shm") as d:
+    with tempfile.TemporaryDirectory(dir=args.dir) as d:
         bench = Bench(args, Path(d))
         try:
             bench.run()

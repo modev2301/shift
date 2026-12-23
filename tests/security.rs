@@ -10,7 +10,7 @@ use shift::{Client, ConnectOptions, PushOptions, Server, ServerOptions, ServerTr
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-const CHECK: PushOptions = PushOptions { skip_unchanged: true, known_hash: None };
+const CHECK: PushOptions = PushOptions { skip_unchanged: true, always_compare_content: false, known_hash: None };
 
 async fn control(s: &TestServer) -> BoxStream {
     Connector::new("127.0.0.1", s.port, &connect_options(None)).await.unwrap().open(Role::Control).await.unwrap().0
@@ -21,7 +21,7 @@ fn push_msg(path: &str, size: u64) -> Vec<u8> {
 }
 
 fn put_msg(path: &str, data: &[u8], hash: &[u8; 32]) -> Vec<u8> {
-    Encoder::default().str(path).raw(hash).u64(0).u16(0).raw(data).0
+    Encoder::default().u8(0).str(path).raw(hash).u64(0).u16(0).raw(data).0
 }
 
 async fn start_push(s: &mut BoxStream, path: &str, size: u64) -> [u8; 16] {
@@ -124,15 +124,15 @@ async fn path_traversal_is_rejected_everywhere() {
     let hash = *blake3::hash(b"secret").as_bytes();
     let mut c = control(&s).await;
     for p in &paths {
-        // push without and with the hash check, pull, manifest
-        for flags in [0, 1] {
+        // push without and with each kind of comparison, and everything else that takes a path
+        for flags in [0, 1, 2, 6, 8] {
             let msg = Encoder::default().str(p).u64(6).u8(flags).raw(&hash).u64(0).u16(0).0;
             write_frame(&mut c, frame::PUSH, &msg).await.unwrap();
             assert_refused(&s, &mut c, &format!("push {p:?}")).await;
         }
-        write_frame(&mut c, frame::PULL, &Encoder::default().str(p).u8(0).u64(0).raw(&[0; 32]).0).await.unwrap();
+        write_frame(&mut c, frame::PULL, &Encoder::default().str(p).u8(0).u64(0).u64(0).raw(&[0; 32]).0).await.unwrap();
         assert_refused(&s, &mut c, &format!("pull {p:?}")).await;
-        write_frame(&mut c, frame::GET, &Encoder::default().str(p).0).await.unwrap();
+        write_frame(&mut c, frame::GET, &Encoder::default().u8(0).str(p).0).await.unwrap();
         assert_refused(&s, &mut c, &format!("get {p:?}")).await;
         write_frame(&mut c, frame::PUT, &put_msg(p, b"secret", &hash)).await.unwrap();
         assert_refused(&s, &mut c, &format!("put {p:?}")).await;
@@ -142,6 +142,8 @@ async fn path_traversal_is_rejected_everywhere() {
         }
         write_frame(&mut c, frame::MANIFEST, &Encoder::default().str(p).u64(6).raw(&hash).0).await.unwrap();
         assert_refused(&s, &mut c, &format!("manifest {p:?}")).await;
+        write_frame(&mut c, frame::QUICK_CHECK, &Encoder::default().str(p).u64(6).u64(1).0).await.unwrap();
+        assert_refused(&s, &mut c, &format!("quick check {p:?}")).await;
     }
     assert_eq!(listing(s.dir.path()), before, "nothing may be created");
     assert_eq!(std::fs::read(outside).unwrap(), b"secret");
@@ -169,7 +171,17 @@ async fn hostile_lengths_are_rejected() {
         h
     };
     // Announcing a huge message must fail at once, not wait for (or allocate) the payload.
-    for ty in [frame::PUSH, frame::PULL, frame::MANIFEST, frame::LIST, frame::PUT, frame::GET, frame::DATA, 255] {
+    for ty in [
+        frame::PUSH,
+        frame::PULL,
+        frame::MANIFEST,
+        frame::LIST,
+        frame::PUT,
+        frame::GET,
+        frame::QUICK_CHECK,
+        frame::DATA,
+        255,
+    ] {
         let mut c = control(&s).await;
         c.write_all(&header(ty, u32::MAX)).await.unwrap();
         assert_refused(&s, &mut c, &format!("frame {ty}")).await;
@@ -179,6 +191,9 @@ async fn hostile_lengths_are_rejected() {
         (frame::PUSH, vec![0xff, 0xff, b'a']),
         (frame::PULL, vec![0xff, 0xff]),
         (frame::MANIFEST, vec![5, 0, b'a']),
+        (frame::QUICK_CHECK, vec![5, 0, b'a']),
+        (frame::PUT, vec![0, 1, 0, b'a', 1]),
+        (frame::GET, vec![]),
         (frame::PUSH, push_msg("x", u64::MAX)),
     ] {
         let mut c = control(&s).await;
@@ -340,7 +355,7 @@ async fn access_can_be_limited_to_one_direction() {
         let mut raw = control(&s).await;
         write_frame(&mut raw, frame::PUT, &put_msg("put", b"x", blake3::hash(b"x").as_bytes())).await.unwrap();
         assert_eq!(read_reply(&mut raw).await.is_ok(), write_ok);
-        write_frame(&mut raw, frame::GET, &Encoder::default().str("old").0).await.unwrap();
+        write_frame(&mut raw, frame::GET, &Encoder::default().u8(0).str("old").0).await.unwrap();
         assert_eq!(read_reply(&mut raw).await.is_ok(), read);
         assert_eq!(c.list("", true).await.is_ok(), read);
         let _ = std::fs::remove_file(&dst);
@@ -412,4 +427,111 @@ async fn plaintext_is_refused_by_default() {
     let connect = ConnectOptions { token: Some(TOKEN.into()), ..Default::default() };
     let c = Client::connect("127.0.0.1", s.port, &connect, TransferOptions::default()).await.unwrap();
     assert_eq!(c.transport_name(), "tcp+tls", "encrypted unless asked otherwise");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bogus_ranges_and_copies_are_rejected() {
+    let s = TestServer::start(|_| {});
+    let size = 20 * MIB as u64;
+    let old = noise(2 * MIB, 1);
+    let ranges = |r: &[(u64, u64)]| r.iter().fold(Encoder::default(), |e, r| e.u64(r.0).u64(r.1).raw(&[0; 32])).0;
+    let copy = |c: &[u64]| c.iter().fold(Encoder::default(), |e, v| e.u64(*v)).0;
+    for (signed, ty, msg) in [
+        // Not the ranges a file of this size is divided into.
+        (true, frame::VERIFY, ranges(&[(1, 2)])),
+        (true, frame::VERIFY, ranges(&[(0, size)])),
+        (true, frame::VERIFY, ranges(&[(8 * MIB as u64, 8 * MIB as u64 + 1)])),
+        // Overlapping, beyond either file, truncated, or without an older version to copy from.
+        (true, frame::COPY, copy(&[0, 0, 10, 5, 0, 10])),
+        (true, frame::COPY, copy(&[0, old.len() as u64, 1])),
+        (true, frame::COPY, copy(&[size, 0, 1])),
+        (true, frame::COPY, copy(&[0, 0, u64::MAX])),
+        (true, frame::COPY, copy(&[0, 0])),
+        (false, frame::COPY, copy(&[0, 0, 1])),
+    ] {
+        write(&s.root(), "f", &old);
+        let mut c = control(&s).await;
+        let flags = if signed { 8 } else { 0 };
+        let push = Encoder::default().str("f").u64(size).u8(flags).raw(&[0; 32]).u64(0).u16(0).0;
+        write_frame(&mut c, frame::PUSH, &push).await.unwrap();
+        assert_eq!(read_reply(&mut c).await.unwrap().0, frame::PUSH_READY);
+        if signed {
+            assert_eq!(read_reply(&mut c).await.unwrap().0, frame::SIGNATURE);
+        }
+        write_frame(&mut c, ty, &msg).await.unwrap();
+        assert_refused(&s, &mut c, &format!("{ty} {msg:?}")).await;
+        drop(c);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(std::fs::read(s.root().join("f")).unwrap() == old);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn batches_are_answered_in_order_and_bounded() {
+    let s = TestServer::start(|_| {});
+    let mut c = control(&s).await;
+    let put = |name: &str, more: u8| {
+        let mut m = put_msg(name, b"x", blake3::hash(b"x").as_bytes());
+        m[0] = more;
+        m
+    };
+    for (name, more) in [("a", 1), ("../b", 1), ("c", 1), ("c", 1), ("d", 0)] {
+        write_frame(&mut c, frame::PUT, &put(name, more)).await.unwrap();
+    }
+    let mut ok = Vec::new();
+    for _ in 0..5 {
+        ok.push(read_reply(&mut c).await.is_ok());
+    }
+    assert_eq!(ok, [true, false, true, false, true], "a file cannot be in a batch twice");
+    assert_eq!(listing(&s.root()), ["a", "c", "d"]);
+    // A batch that never ends is answered all the same, before it takes up much memory.
+    for i in 0..64 {
+        write_frame(&mut c, frame::GET, &Encoder::default().u8(1).str(if i % 2 == 0 { "a" } else { "no" }).0)
+            .await
+            .unwrap();
+    }
+    for i in 0..64 {
+        assert_eq!(read_reply(&mut c).await.is_ok(), i % 2 == 0);
+    }
+    // Any other request ends a batch.
+    write_frame(&mut c, frame::PUT, &put("e", 1)).await.unwrap();
+    write_frame(&mut c, frame::QUICK_CHECK, &Encoder::default().str("e").u64(1).u64(0).0).await.unwrap();
+    assert_eq!(read_reply(&mut c).await.unwrap().0, frame::PUT_OK);
+    assert_eq!(read_reply(&mut c).await.unwrap(), (frame::QUICK_CHECK_RESULT, vec![2]));
+    write_frame(&mut c, frame::PUT, &put("g", 1)).await.unwrap();
+    write_frame(&mut c, frame::GET, &Encoder::default().u8(0).str("a").0).await.unwrap();
+    assert_refused(&s, &mut c, "mixed").await;
+}
+
+/// Ranges are verified as soon as they arrive. Data written after that must not slip through.
+#[tokio::test(flavor = "multi_thread")]
+async fn rewriting_verified_data_is_noticed() {
+    let s = TestServer::start(|_| {});
+    for size in [MIB, 10 * MIB] {
+        let data = noise(size, 1);
+        let mut c = control(&s).await;
+        start_push(&mut c, "f", size as u64).await;
+        for (i, chunk) in data.chunks(MIB).enumerate() {
+            write_data(&mut c, (i * MIB) as u64, chunk.len(), false, chunk).await.unwrap();
+        }
+        write_data(&mut c, 5, 1, false, &[data[5] ^ 1]).await.unwrap();
+        write_frame(&mut c, frame::FINISH, blake3::hash(&data).as_bytes()).await.unwrap();
+        assert_eq!(read_reply(&mut c).await.unwrap().0, frame::HASH_MISMATCH);
+        assert!(!s.root().join("f").exists());
+    }
+}
+
+/// A server that accepts files only must not answer questions about those it has.
+#[tokio::test(flavor = "multi_thread")]
+async fn write_only_servers_reveal_nothing_by_comparing() {
+    let s = TestServer::start(|o| o.access.read = false);
+    let size = 2 * MIB as u64;
+    write(&s.root(), "f", &noise(size as usize, 1));
+    let mut c = control(&s).await;
+    write_frame(&mut c, frame::QUICK_CHECK, &Encoder::default().str("f").u64(size).u64(1).0).await.unwrap();
+    assert_eq!(read_reply(&mut c).await.unwrap(), (frame::QUICK_CHECK_RESULT, vec![0]));
+    let push = Encoder::default().str("f").u64(size).u8(2 | 8).raw(&[0; 32]).u64(1).u16(0).0;
+    write_frame(&mut c, frame::PUSH, &push).await.unwrap();
+    let (ty, p) = read_reply(&mut c).await.unwrap();
+    assert_eq!((ty, &p[16..]), (frame::PUSH_READY, &[0; 9][..]), "no signature, and no size of the old version");
 }

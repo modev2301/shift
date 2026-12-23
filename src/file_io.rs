@@ -50,6 +50,49 @@ pub fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<
     Ok(())
 }
 
+/// Copy between files, inside the kernel if possible. File systems with copy-on-write then only
+/// reference the data.
+pub fn copy_at(from: &File, mut src: u64, to: &File, mut dst: u64, mut len: u64) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        while len > 0 {
+            let (mut s, mut d) = (src as i64, dst as i64);
+            let n = len.min(1 << 30) as usize;
+            // SAFETY: both descriptors are open, and the offsets are valid for writes.
+            let n = unsafe { libc::copy_file_range(from.as_raw_fd(), &mut s, to.as_raw_fd(), &mut d, n, 0) };
+            match n {
+                1.. => (src, dst, len) = (src + n as u64, dst + n as u64, len - n as u64),
+                // End of file, or not supported here. The fallback finds out.
+                0 => break,
+                _ if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {}
+                _ => break,
+            }
+        }
+    }
+    let mut buf = vec![0; len.min(1024 * 1024) as usize];
+    while len > 0 {
+        let n = len.min(buf.len() as u64) as usize;
+        read_exact_at(from, &mut buf[..n], src)?;
+        write_all_at(to, &buf[..n], dst)?;
+        (src, dst, len) = (src + n as u64, dst + n as u64, len - n as u64);
+    }
+    Ok(())
+}
+
+/// Ask the system to start writing this part of a file to disk, so that a later sync has less left
+/// to do. Only a hint.
+pub fn start_writeback(file: &File, offset: u64, len: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the descriptor is open; no memory is involved.
+        unsafe { libc::sync_file_range(file.as_raw_fd(), offset as i64, len as i64, libc::SYNC_FILE_RANGE_WRITE) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, offset, len);
+}
+
 /// Open (or create) a partial file read-write *without truncating*, sized to `size`.
 /// Returns the file and whether it already existed.
 pub fn open_part(path: &std::path::Path, size: u64) -> io::Result<(File, bool)> {

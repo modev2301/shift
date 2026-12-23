@@ -5,8 +5,8 @@ mod common;
 use common::*;
 use shift::{PushOptions, ServerTrust, TransferError, TransferOptions, TransferStatus};
 
-const CHECK: PushOptions = PushOptions { skip_unchanged: true, known_hash: None };
-const FORCE: PushOptions = PushOptions { skip_unchanged: false, known_hash: None };
+const CHECK: PushOptions = PushOptions { skip_unchanged: true, always_compare_content: false, known_hash: None };
+const FORCE: PushOptions = PushOptions { skip_unchanged: false, always_compare_content: false, known_hash: None };
 
 /// Push and pull files of awkward sizes over one connection.
 async fn roundtrip(server: &TestServer, trust: Option<ServerTrust>, compress: bool, name: &str) {
@@ -31,6 +31,7 @@ async fn roundtrip(server: &TestServer, trust: Option<ServerTrust>, compress: bo
             assert_eq!((r.bytes, r.status), (size as u64, TransferStatus::Completed));
             assert!(std::fs::read(server.root().join(format!("up/{size}"))).unwrap() == data, "push of {size}");
         }
+        std::fs::remove_dir_all(local.path().join("down")).ok();
         let dst = local.path().join("down/dst");
         let r = c.pull(&format!("up/{size}"), &dst).await.unwrap();
         assert_eq!(r.bytes, size as u64);
@@ -91,7 +92,7 @@ async fn unchanged_files_are_skipped_and_corruption_is_repaired() {
     bad[12345] ^= 1;
     std::fs::write(s.root().join("f"), &bad).unwrap();
     let r = c.push(&src, "f", CHECK).await.unwrap();
-    assert_eq!((r.status, r.bytes), (TransferStatus::Completed, data.len() as u64));
+    assert_eq!((r.status, r.bytes), (TransferStatus::Completed, 64 << 10), "only the damaged block");
     assert!(std::fs::read(s.root().join("f")).unwrap() == data);
     let r = c.push(&src, "f", FORCE).await.unwrap();
     assert_eq!(r.status, TransferStatus::Completed, "--force always sends");
@@ -194,7 +195,8 @@ async fn interrupted_pull_resumes() {
     for r in &plan[..3] {
         let (a, b) = (r.start as usize, r.end as usize);
         part[a..b].copy_from_slice(&data[a..b]);
-        cp.record(*r, *blake3::hash(&data[a..b]).as_bytes()).unwrap();
+        let file = std::fs::File::open(&served).unwrap();
+        cp.record(*r, shift::integrity::hash_part(&file, *r, data.len() as u64).unwrap()).unwrap();
     }
     drop(cp);
     part[plan[2].start as usize] ^= 1;
@@ -387,7 +389,7 @@ async fn batches_survive_a_session_limit() {
                             remote,
                             local,
                             size: size(i) as u64,
-                            opts: shift::PullOptions { skip_unchanged: check },
+                            opts: shift::PullOptions { skip_unchanged: check, ..Default::default() },
                         }
                     } else {
                         let local = write(local.path(), &name, &noise(size(i), i as u8));
@@ -426,7 +428,7 @@ async fn batches_survive_a_session_limit() {
 async fn only_differences_are_sent() {
     let s = TestServer::start(|_| {});
     let local = tempfile::tempdir().unwrap();
-    let opts = |streams| TransferOptions { delta: Some(true), streams, ..Default::default() };
+    let opts = |streams| TransferOptions { streams, ..Default::default() };
     let old = noise(60 * MIB, 1);
     // Many small changes, one inserted block, and data appended.
     let mut new = old.clone();
@@ -458,7 +460,7 @@ async fn only_differences_are_sent() {
     assert_eq!(c.push(&src, "f", CHECK).await.unwrap().bytes_reused, 0);
     write(&s.root(), "f", &old);
     let src = write(local.path(), "src", &new);
-    let off = TransferOptions { delta: Some(false), ..Default::default() };
+    let off = TransferOptions { whole_files: true, ..Default::default() };
     let r = client(s.port, None, off).await.unwrap().push(&src, "f", CHECK).await.unwrap();
     assert_eq!(r.bytes_reused, 0);
     let s = TestServer::start(|o| o.access.read = false);
@@ -466,4 +468,87 @@ async fn only_differences_are_sent() {
     let r = client(s.port, None, opts(None)).await.unwrap().push(&src, "f", CHECK).await.unwrap();
     assert_eq!(r.bytes_reused, 0);
     assert!(std::fs::read(s.root().join("f")).unwrap() == new);
+}
+
+/// Size and modification time decide, and content only if they leave it open.
+#[tokio::test(flavor = "multi_thread")]
+async fn up_to_date_files_are_recognised() {
+    let s = TestServer::start(|_| {});
+    let d = tempfile::tempdir().unwrap();
+    let mut c = s.client().await;
+    let strict = PushOptions { always_compare_content: true, ..CHECK };
+    let strict_pull = shift::PullOptions { skip_unchanged: true, always_compare_content: true };
+    let quick_pull = shift::PullOptions { skip_unchanged: true, ..Default::default() };
+    for size in [100, 9 * MIB] {
+        let (a, b) = (noise(size, 1), noise(size, 2));
+        let src = write(d.path(), "f", &a);
+        let mtime = std::fs::metadata(&src).unwrap().modified().unwrap();
+        let set = |p: &std::path::Path, content: &[u8], t| {
+            std::fs::write(p, content).unwrap();
+            std::fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+        };
+        let remote = s.root().join("f");
+        let later = mtime + std::time::Duration::from_secs(1);
+        for (content, time, opts, pull, skip) in [
+            (&a, mtime, CHECK, quick_pull, true),
+            (&a, later, CHECK, quick_pull, true),
+            (&b, later, CHECK, quick_pull, false),
+            // Indistinguishable without reading, as with rsync.
+            (&b, mtime, CHECK, quick_pull, true),
+            (&b, mtime, strict, strict_pull, false),
+            (&a, mtime, strict, strict_pull, true),
+        ] {
+            let expected = if skip { TransferStatus::Skipped } else { TransferStatus::Completed };
+            set(&remote, content, time);
+            assert_eq!(c.push(&src, "f", opts).await.unwrap().status, expected);
+            assert!(skip || std::fs::read(&remote).unwrap() == a);
+
+            set(&remote, &a, mtime);
+            let local = d.path().join("local");
+            set(&local, content, time);
+            assert_eq!(c.pull_with("f", &local, pull).await.unwrap().status, expected);
+            assert!(skip || std::fs::read(&local).unwrap() == a);
+        }
+    }
+}
+
+/// Data from different versions of the source must not end up in one file.
+#[tokio::test(flavor = "multi_thread")]
+async fn source_changing_during_transfer_is_noticed() {
+    use std::io::{Seek, Write};
+    let old = noise(60 * MIB, 1);
+    for push in [true, false] {
+        for append in [true, false] {
+            let s = TestServer::start(|_| {});
+            let local = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(s.root()).unwrap();
+            let (from, to) = if push { (local.path().into(), s.root()) } else { (s.root(), local.path().into()) };
+            let src = write(&from, "f", &old);
+            let gate = Gate::start(s.port, 30 * MIB).await;
+            let opts = TransferOptions { streams: Some(1), ..Default::default() };
+            let mut c = client(gate.port, None, opts).await.unwrap();
+            let change = async {
+                gate.reached.notified().await;
+                let mut f = std::fs::File::options().write(true).open(&src).unwrap();
+                // The beginning has been sent by now.
+                f.seek(if append { std::io::SeekFrom::End(0) } else { std::io::SeekFrom::Start(0) }).unwrap();
+                f.write_all(b"changed").unwrap();
+                drop(f);
+                gate.resume.notify_one();
+            };
+            let dst = to.join("f");
+            let transfer = async {
+                if push {
+                    c.push(&src, "f", FORCE).await
+                } else {
+                    c.pull("f", &dst).await
+                }
+            };
+            let (result, ()) = tokio::join!(transfer, change);
+            // What a growing file contained at the beginning is still consistent.
+            assert_eq!(result.is_ok(), append, "push {push}: {result:?}");
+            assert_eq!(dst.exists(), append);
+            assert!(!append || std::fs::read(&dst).unwrap() == old);
+        }
+    }
 }

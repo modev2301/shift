@@ -1,66 +1,81 @@
 # Benchmarks
 
-Measured with [`scripts/benchmark.py`](../scripts/benchmark.py) on a Linux VM with 4 CPUs. Client
-and server share those CPUs. Files are in memory (`/dev/shm`), so storage is not measured, and hold
-random data, so compression helps nobody. CPU is client plus server. RSS is the largest single
-process.
+Measured with [`scripts/benchmark.py`](../scripts/benchmark.py) on a Linux VM with 4 CPUs, which
+client and server share. Unless noted, files are in memory (`/dev/shm`), so storage is not measured,
+and every number is the median of 3 runs. Files hold random data, so compression helps nobody. CPU is
+the time of client plus server. RSS is the largest single process. All tools run with their
+defaults, except that rsync keeps modification times (`-t`) and sends new files whole (`-W`).
 
-Shift hashes the whole file on both sides (BLAKE3) and publishes it atomically. scp does neither.
-rsync runs with `-W` (no delta algorithm), except when updating a changed file.
+Repeated runs of the same case differ by 10 to 20%. No physical network was measured.
 
-No physical LAN or WAN was measured, and only uploads were.
+Shift does more than the others: it hashes every file on both sides, reads it back after writing, and
+syncs it to disk before giving it its name.
 
 ## Loopback
 
-```bash
-cargo build --release
-python3 scripts/benchmark.py --size-mib 1024 --runs 3
-```
+Seconds, with CPU seconds in parentheses:
 
-| Tool | MiB/s | seconds | CPU s | peak RSS MiB |
+| | shift | shift --plaintext | rsync (ssh) | scp | rclone (sftp) |
+|---|---:|---:|---:|---:|---:|
+| Upload 1 GiB | **0.79** (2.6) | 0.49 (1.7) | 2.46 (5.6) | 1.94 (4.1) | 3.46 (7.0) |
+| Download 1 GiB | **0.65** (2.2) | 0.54 (1.8) | 2.46 (5.7) | 2.25 (4.9) | 3.41 (8.2) |
+| Upload 5,000 files of 16 KiB | **0.20** (0.5) | 0.19 (0.5) | 0.55 (0.8) | 3.06 (2.9) | 7.37 (24) |
+| Download 5,000 files of 16 KiB | **0.22** (0.5) | 0.15 (0.4) | 0.41 (0.6) | 3.14 (2.9) | 8.11 (26) |
+| Upload the same 5,000, unchanged | **0.07** (0.1) | 0.04 (0.1) | 0.24 (0.1) | 3.76 (3.4) | 0.19 (0.2) |
+| Download the same 5,000, unchanged | **0.05** (0.1) | 0.03 (0.0) | 0.23 (0.1) | 2.91 (2.6) | 0.19 (0.2) |
+| Upload an edited 1 GiB file | **0.88** (2.8) | 0.94 (3.2) | 1.18 (**1.4**) | 2.45 (5.1) | 3.45 (6.6) |
+| Download an edited 1 GiB file | **1.06** (3.2) | 0.93 (3.0) | 1.19 (**1.4**) | 2.26 (4.7) | 3.56 (8.9) |
+
+*Edited* means that the destination has a version from before about 10 single bytes were changed and
+100 kB inserted in the middle. Here shift needs twice the CPU time of rsync, for the extra hashing and
+reading described above. On loopback, sending the whole file would be faster still.
+
+Peak memory: 25-45 MiB for shift, 18 MiB for rsync and scp, 50-115 MiB for rclone.
+
+The statically linked Linux binary that the release workflow builds (musl) was about 15% slower than
+these when last measured.
+
+## Small files on a disk
+
+3,000 files of 16 KiB on ext4, on the VM's virtual disk. Encrypted, 7 runs (rsync: 5), repeated three
+times:
+
+| | Upload: seconds | CPU s | Download: seconds | CPU s |
 |---|---:|---:|---:|---:|
-| shift (plaintext) | 1117 | 0.92 | 2.45 | 29 |
-| shift --tls | 1059 | 0.97 | 2.81 | 31 |
-| scp | 435 | 2.35 | 4.71 | 18 |
-| rsync (ssh) | 448 | 2.28 | 5.00 | 18 |
-| rclone (sftp) | 291 | 3.52 | 6.77 | 69 |
-| iperf3 -P 1 (network only) | 2379 | | | |
-| iperf3 -P 8 (network only) | 12218 | | | |
+| shift | 0.38-0.46 | 0.9-1.1 | 0.36-0.40 | 0.7-0.8 |
+| rsync (ssh) | 0.45-0.48 | 0.5-0.6 | 0.38-0.40 | 0.5 |
+| rsync --fsync (ssh), 1 x 3 runs | 2.14 | 1.9 | 2.08 | 1.6 |
 
-The statically linked Linux binary that the release workflow builds (musl) is about 15% slower than
-this on loopback.
+This is a tie in time, and rsync uses less CPU. But by default rsync leaves the files in the page
+cache, where a power failure can destroy them. When asked to sync them as shift does, it takes five
+times as long as shift, which syncs them in batches. Other runs of shift took up to 0.62 s.
 
 ## Emulated WAN
 
-40 ms round trip, 0.1% packet loss each way, 200 Mbit/s (at most 23.8 MiB/s).
+40 ms round trip, 0.1% packet loss each way, 200 Mbit/s (at most 23.8 MiB/s). Seconds, encrypted:
 
-```bash
-sudo python3 scripts/benchmark.py --size-mib 64 --runs 3 --delay-ms 20 --loss 0.001 --mbit 200
-```
+| | shift | rsync, BBR | rsync, CUBIC |
+|---|---:|---:|---:|
+| Upload 64 MiB | **3.60** | 4.82 | 45.05 |
+| Upload 1,000 files of 16 KiB | **1.26** | 2.06 | 3.45 |
+| Download 1,000 files of 16 KiB | **1.29** | | 3.73 |
+| Upload 2,000 unchanged files | **0.30** | 0.94 | 0.97 |
+| Download 2,000 unchanged files | **0.27** | | 0.98 |
+| Upload an edited 64 MiB file | **0.54** | | 1.21 |
+| Download an edited 64 MiB file | **0.59** | | 1.24 |
+| Upload an edited 512 MiB file | **0.82** | 1.65 | 1.51 |
+| Download an edited 512 MiB file | **0.90** | | 1.61 |
 
-**Congestion control matters more than the tool here.** On Linux, shift asks the kernel for BBR on
-every connection that is not loopback. The other tools use the system default, usually CUBIC, which
-the benchmark selects for them. The kernel may refuse BBR (not available, or not listed in
+**Congestion control matters more than the tool for large files.** On Linux, shift asks the kernel
+for BBR on every connection that is not loopback. The other tools use the system default, usually
+CUBIC. The kernel may refuse BBR (not available, or not listed in
 `net.ipv4.tcp_allowed_congestion_control`), and other operating systems do not offer it this way.
-Shift then uses the system default as well. That case was measured with a build that asks for CUBIC.
+Shift then uses the system default as well. An earlier version, built to ask for CUBIC, took 11.5 s
+for the 64 MiB and 1.65 s for the 1,000 files.
 
-| Tool | Congestion control | MiB/s | seconds | CPU s | peak RSS MiB |
-|---|---|---:|---:|---:|---:|
-| shift (plaintext) | BBR | 18 | 3.62 | 0.28 | 18 |
-| shift --tls | BBR | 18 | 3.62 | 0.38 | 18 |
-| shift (plaintext) | CUBIC | 5 | 11.70 | 0.47 | 17 |
-| shift --tls | CUBIC | 6 | 11.54 | 0.65 | 17 |
-| scp | CUBIC | 2 | 34.49 | 0.97 | 17 |
-| rsync (ssh) | CUBIC | 2 | 39.43 | 1.00 | 17 |
-| rclone (sftp) | CUBIC | 2 | 37.58 | 1.41 | 60 |
-| iperf3 -P 1 (network only) | CUBIC | 4.89 | | | |
-| iperf3 -P 8 (network only) | CUBIC | 15.4 | | | |
-
-- With BBR for everyone (2 runs), scp, rsync and rclone reached 13-14 MiB/s.
-- Larger files use more parallel streams, which helps CUBIC: with 256 MiB, `shift --tls` reached
-  16 MiB/s with CUBIC and 21 MiB/s with BBR (3 runs each).
-- Heavy loss is hard on CUBIC even so: at 100 ms round trip, 1% loss and 100 Mbit/s, 64 MiB ran at
-  1 MiB/s, compared with 7 MiB/s with BBR (1 run each).
+The other tools, measured with that earlier version and CUBIC: 64 MiB took scp 34 s and rclone 38 s;
+1,000 files took scp 170 s and rclone 88 s (1 run each; more parallel transfers than its default of
+four would help rclone).
 
 For long or lossy links, make BBR available on the machine that sends the data:
 
@@ -73,57 +88,19 @@ The kernel used here lacks `tc netem`, so the link was emulated by
 [`scripts/wan_emulator.py`](../scripts/wan_emulator.py), which passes real packets between two
 network namespaces. Loss is random and independent for each packet, which is harsh on CUBIC.
 
-### Many small files
-
-1,000 files of 16 KiB in one directory, over the same link:
+## Reproducing this
 
 ```bash
-sudo python3 scripts/benchmark.py --files 1000 --file-kib 16 --runs 3 --delay-ms 20 --loss 0.001 --mbit 200
+cargo build --release
+python3 scripts/benchmark.py --size-mib 1024
+python3 scripts/benchmark.py --files 5000
+python3 scripts/benchmark.py --files 5000 --unchanged
+python3 scripts/benchmark.py --size-mib 1024 --edited
+python3 scripts/benchmark.py --files 3000 --dir /some/directory/on/disk
 ```
 
-| Tool | Congestion control | MiB/s | seconds | runs |
-|---|---|---:|---:|---:|
-| shift (plaintext) | BBR | 14.0 | 1.11 | 3 |
-| shift --tls | BBR | 13.5 | 1.16 | 3 |
-| shift (plaintext) | CUBIC | 11.3 | 1.38 | 3 |
-| shift --tls | CUBIC | 9.5 | 1.65 | 3 |
-| rsync (ssh) | CUBIC | 3.0 | 5.20 | 3 |
-| rclone (sftp) | CUBIC | 0.2 | 88.16 | 1 |
-| scp | CUBIC | 0.1 | 169.96 | 1 |
-
-rclone ran with its default of four parallel transfers. More would help it.
-
-The same on loopback, with 5,000 files (`--files 5000`). Everything is in memory, which hides that
-shift, unlike the others, syncs every file to disk:
-
-| Tool | MiB/s | seconds | CPU s | peak RSS MiB |
-|---|---:|---:|---:|---:|
-| shift (plaintext) | 253.5 | 0.31 | 0.85 | 33 |
-| shift --tls | 231.4 | 0.34 | 0.82 | 36 |
-| scp | 25.2 | 3.10 | 2.85 | 17 |
-| rsync (ssh) | 146.2 | 0.53 | 0.74 | 17 |
-| rclone (sftp) | 9.7 | 8.01 | 25.82 | 55 |
-
-### A changed file
-
-The destination has a version of the file from before about 10 single bytes were changed and 100 kB
-inserted in the middle. Same link, shift with BBR and rsync with CUBIC, 5 runs:
-
-```bash
-sudo python3 scripts/benchmark.py --edited --size-mib 64 --runs 5 --delay-ms 20 --loss 0.001 --mbit 200
-```
-
-| Tool | 64 MiB: seconds | CPU s | 512 MiB: seconds | CPU s |
-|---|---:|---:|---:|---:|
-| shift (plaintext) | 0.72 | 0.40 | 1.73 | 2.53 |
-| shift --tls | 0.79 | 0.41 | 1.68 | 2.65 |
-| rsync (ssh) | 1.22 | 0.21 | 1.58 | 0.88 |
-
-With large files, rsync is slightly faster and uses a third of the CPU time. Shift reads the
-finished file back to verify it.
-
-On loopback, comparing (`--delta`) takes 1.8 s for 1 GiB, and sending everything 0.9 s. That is why
-shift compares only on slower networks.
+Add `--download` for the other direction, and for the WAN, as root,
+`--delay-ms 20 --loss 0.001 --mbit 200`, with `--cc bbr` to give all tools BBR.
 
 ## Why there is no QUIC
 

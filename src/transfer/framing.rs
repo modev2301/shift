@@ -43,6 +43,8 @@ pub mod frame {
     pub const PUSH_SKIP: u8 = 11;
     /// S->C: send it; carries the transfer id.
     pub const PUSH_READY: u8 = 12;
+    /// S->C: the server's file has the same size. Offer it again with its hash.
+    pub const PUSH_COMPARE: u8 = 18;
     /// C->S: ranges believed complete, with hashes.
     pub const VERIFY: u8 = 13;
     /// S->C: one byte per range, 1 = verified.
@@ -60,17 +62,19 @@ pub mod frame {
     pub const PULL_DONE: u8 = 23;
     /// S->C: the client's copy is identical.
     pub const PULL_SKIP: u8 = 24;
+    /// S->C: the client's copy has the same size. Ask again with its hash.
+    pub const PULL_COMPARE: u8 = 35;
+    /// C->S: which of these files are needed, judging by size and modification time?
+    pub const QUICK_CHECK: u8 = 36;
+    pub const QUICK_CHECK_RESULT: u8 = 37;
     /// C->S: which of these files are needed?
     pub const MANIFEST: u8 = 30;
     /// S->C: one byte per file, 1 = already have it.
     pub const MANIFEST_RESULT: u8 = 31;
-    /// C->S, during a push or pull: describe the chunks of your version.
-    pub const SIGN: u8 = 50;
+    /// S->C, after `PUSH_READY` or `PULL_INFO`: hashes of the blocks of the server's file.
     pub const SIGNATURE: u8 = 51;
-    pub const SIGNATURE_END: u8 = 52;
     /// C->S, during a push: copy these parts from the old version.
     pub const COPY: u8 = 53;
-    pub const COPY_OK: u8 = 54;
     /// C->S: a whole small file.
     pub const PUT: u8 = 25;
     pub const PUT_OK: u8 = 26;
@@ -266,13 +270,16 @@ pub async fn read_payload<R: AsyncRead + Unpin>(r: &mut R, len: usize) -> Result
 }
 
 pub async fn write_error<W: AsyncWrite + Unpin>(w: &mut W, e: &TransferError) -> Result<(), TransferError> {
+    write_frame(w, frame::ERROR, error_message(e).as_bytes()).await
+}
+
+pub fn error_message(e: &TransferError) -> String {
     let msg = match e {
         // The client adds its own "remote" prefix.
         TransferError::RemoteError(m) => m.clone(),
         e => e.to_string(),
     };
-    let msg: String = msg.chars().take(1000).collect();
-    write_frame(w, frame::ERROR, msg.as_bytes()).await
+    msg.chars().take(1000).collect()
 }
 
 /// Client side: turn the payload of an `ERROR` frame into an error.
@@ -316,6 +323,8 @@ pub async fn with_keepalive<T, W: AsyncWrite + Unpin>(
 // ---- data frames ----
 
 const DATA_META: usize = 13;
+/// Bytes before the payload of every frame.
+pub const FRAME_HEADER: usize = 5;
 const FLAG_LZ4: u8 = 1;
 
 #[derive(Debug, Clone, Copy)]
@@ -428,6 +437,12 @@ pub struct Channel {
     pub mutual_tls: bool,
 }
 
+impl Channel {
+    fn is_tls(&self) -> bool {
+        self.binding != [0; 32]
+    }
+}
+
 fn hello(kind: u8, nonce: &[u8; NONCE_LEN]) -> [u8; HELLO_LEN] {
     let mut h = [0u8; HELLO_LEN];
     h[..4].copy_from_slice(&MAGIC);
@@ -447,6 +462,17 @@ fn parse_hello(h: &[u8; HELLO_LEN]) -> Result<(u8, [u8; NONCE_LEN]), TransferErr
     Ok((h[5], h[6..].try_into().expect("fixed size")))
 }
 
+/// Over TLS, the binding is unique to the session and nobody else can choose it, so a proof needs no
+/// further contribution from the server. The client then sends it right away, which saves a round
+/// trip on every stream.
+fn proof_nonce(channel: &Channel, server_nonce: [u8; NONCE_LEN]) -> [u8; NONCE_LEN] {
+    if channel.is_tls() {
+        [0; NONCE_LEN]
+    } else {
+        server_nonce
+    }
+}
+
 /// Authenticate to the server and verify that it knows the token too. Returns the round-trip time.
 pub async fn client_handshake<S: Stream + ?Sized>(
     s: &mut S,
@@ -456,43 +482,58 @@ pub async fn client_handshake<S: Stream + ?Sized>(
 ) -> Result<Duration, TransferError> {
     let (role, id) = role.parts();
     let client_nonce = random_bytes()?;
+    // Go without the token only when *we* verified the server's certificate against our CA.
+    // Otherwise an impostor could simply claim that no token is needed.
+    let method = if channel.mutual_tls { METHOD_MTLS } else { METHOD_TOKEN };
+    let key = if channel.mutual_tls {
+        None
+    } else {
+        let none = || TransferError::AuthFailed("no token for this server; run `shift login HOST`".into());
+        Some(key.ok_or_else(none)?)
+    };
+    let no_nonce = proof_nonce(channel, [0; NONCE_LEN]);
+    let transcript = |server_nonce| Transcript {
+        role,
+        transfer_id: &id,
+        client_nonce: &client_nonce,
+        server_nonce,
+        binding: &channel.binding,
+    };
+    let proof = |server_nonce| {
+        let mut msg = [0u8; PROOF_LEN + 16];
+        if let Some(k) = key {
+            msg[..PROOF_LEN].copy_from_slice(&k.prove(Side::Client, &transcript(server_nonce)));
+        }
+        msg[PROOF_LEN..].copy_from_slice(&id);
+        msg
+    };
+
     let start = std::time::Instant::now();
-    s.write_all(&hello(role, &client_nonce)).await.map_err(net)?;
+    let mut first = hello(role, &client_nonce).to_vec();
+    if channel.is_tls() {
+        first.extend_from_slice(&proof(&no_nonce));
+    }
+    s.write_all(&first).await.map_err(net)?;
     s.flush().await.map_err(net)?;
     let mut h = [0u8; HELLO_LEN];
     s.read_exact(&mut h).await.map_err(net)?;
     let rtt = start.elapsed();
-    let (method, server_nonce) = parse_hello(&h)?;
-    let t = Transcript {
-        role,
-        transfer_id: &id,
-        client_nonce: &client_nonce,
-        server_nonce: &server_nonce,
-        binding: &channel.binding,
-    };
-    // Only skip the token when *we* verified the server's certificate against our CA. Otherwise an
-    // impostor could simply claim that no token is needed.
-    let key = match method {
-        METHOD_MTLS if channel.mutual_tls => None,
-        METHOD_TOKEN => Some(
-            key.ok_or_else(|| TransferError::AuthFailed("no token for this server; run `shift login HOST`".into()))?,
-        ),
-        _ => return Err(TransferError::AuthFailed("server offered no acceptable authentication".into())),
-    };
-    let mut msg = [0u8; PROOF_LEN + 16];
-    if let Some(k) = key {
-        msg[..PROOF_LEN].copy_from_slice(&k.prove(Side::Client, &t));
+    let (offered, server_nonce) = parse_hello(&h)?;
+    if offered != method {
+        return Err(TransferError::AuthFailed("server offered no acceptable authentication".into()));
     }
-    msg[PROOF_LEN..].copy_from_slice(&id);
-    s.write_all(&msg).await.map_err(net)?;
-    s.flush().await.map_err(net)?;
+    let server_nonce = proof_nonce(channel, server_nonce);
+    if !channel.is_tls() {
+        s.write_all(&proof(&server_nonce)).await.map_err(net)?;
+        s.flush().await.map_err(net)?;
+    }
     let mut reply = [0u8; 1 + PROOF_LEN];
     s.read_exact(&mut reply).await.map_err(net)?;
     if reply[0] != 0 {
         return Err(TransferError::AuthFailed("the server rejected the token".into()));
     }
     let proof = reply[1..].try_into().expect("fixed size");
-    if key.is_some_and(|k| !k.verify(Side::Server, &t, &proof)) {
+    if key.is_some_and(|k| !k.verify(Side::Server, &transcript(&server_nonce), &proof)) {
         return Err(TransferError::AuthFailed("the server could not prove that it knows the token".into()));
     }
     Ok(rtt)
@@ -515,6 +556,7 @@ pub async fn server_handshake<S: Stream + ?Sized>(
         s.flush().await.map_err(net)?;
     }
     let (role, client_nonce) = parsed?;
+    let server_nonce = proof_nonce(channel, server_nonce);
     let mut msg = [0u8; PROOF_LEN + 16];
     s.read_exact(&mut msg).await.map_err(net)?;
     let proof: [u8; PROOF_LEN] = msg[..PROOF_LEN].try_into().expect("fixed size");
@@ -592,6 +634,38 @@ mod tests {
         let relayed = Channel { binding: [1; 32], ..PLAIN };
         let (c, s) = handshake(Some("t"), Some("t"), PLAIN, relayed).await;
         assert!(c.is_err() && s.is_err());
+    }
+
+    /// Without TLS nothing but the server's nonce makes a handshake unique.
+    #[tokio::test]
+    async fn recorded_plaintext_handshakes_cannot_be_replayed() {
+        let key = AuthKey::new("t");
+        let (mut a, mut b) = tokio::io::duplex(1024);
+        let (mut tap_client, mut tap_server) = tokio::io::duplex(1024);
+        let recorded = async {
+            // Relay the three messages of the handshake, keeping what the client sends.
+            let mut sent = vec![0u8; HELLO_LEN + PROOF_LEN + 16];
+            let mut buf = [0u8; HELLO_LEN];
+            b.read_exact(&mut sent[..HELLO_LEN]).await.unwrap();
+            tap_client.write_all(&sent[..HELLO_LEN]).await.unwrap();
+            tap_client.read_exact(&mut buf).await.unwrap();
+            b.write_all(&buf).await.unwrap();
+            b.read_exact(&mut sent[HELLO_LEN..]).await.unwrap();
+            tap_client.write_all(&sent[HELLO_LEN..]).await.unwrap();
+            let mut reply = [0u8; 1 + PROOF_LEN];
+            tap_client.read_exact(&mut reply).await.unwrap();
+            b.write_all(&reply).await.unwrap();
+            sent
+        };
+        let (sent, client, server) = tokio::join!(
+            recorded,
+            client_handshake(&mut a, Role::Control, Some(&key), &PLAIN),
+            server_handshake(&mut tap_server, Some(&key), &PLAIN)
+        );
+        assert!(client.is_ok() && server.is_ok());
+        let (mut a, mut b) = tokio::io::duplex(1024);
+        a.write_all(&sent).await.unwrap();
+        assert!(matches!(server_handshake(&mut b, Some(&key), &PLAIN).await, Err(TransferError::AuthFailed(_))));
     }
 
     #[tokio::test]

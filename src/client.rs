@@ -3,6 +3,7 @@
 use crate::error::TransferError;
 use crate::integrity::Hash;
 use crate::paths::MAX_PATH_LEN;
+use crate::resume::SourceId;
 use crate::transfer::framing::{
     frame, proto, read_reply, write_frame, BoxStream, Decoder, Encoder, Role, MAX_CONTROL_FRAME,
 };
@@ -16,9 +17,9 @@ pub struct TransferOptions {
     pub streams: Option<usize>,
     pub chunk_size: Option<usize>,
     pub compress: bool,
-    /// Compare with an older version at the destination and send only the differences. `None`
-    /// does so unless the network is fast enough for sending everything to be quicker.
-    pub delta: Option<bool>,
+    /// Send changed files in full instead of only what differs from the version at the
+    /// destination.
+    pub whole_files: bool,
     pub show_progress: bool,
 }
 
@@ -39,6 +40,8 @@ pub struct ListEntry {
     pub path: String,
     pub is_dir: bool,
     pub size: u64,
+    /// In nanoseconds since 1970, 0 if unknown.
+    pub mtime_ns: i64,
 }
 
 #[derive(Debug, Default)]
@@ -48,10 +51,48 @@ pub struct Listing {
     pub skipped: u64,
 }
 
+/// What can be said about a file at the destination without reading it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickCheck {
+    /// Absent, or of a different size.
+    Needed = 0,
+    /// Same size and modification time.
+    UpToDate = 1,
+    /// Same size, but another modification time. The content has to be compared.
+    Unclear = 2,
+}
+
+impl From<u8> for QuickCheck {
+    fn from(b: u8) -> Self {
+        match b {
+            1 => Self::UpToDate,
+            2 => Self::Unclear,
+            _ => Self::Needed,
+        }
+    }
+}
+
+impl QuickCheck {
+    /// Compare a source with what is at its destination.
+    pub fn new(source: SourceId, dest: &std::path::Path) -> Self {
+        match std::fs::metadata(dest) {
+            Ok(m) if m.is_file() && m.len() == source.size => {
+                if source.mtime_ns != 0 && SourceId::of(&m) == source {
+                    Self::UpToDate
+                } else {
+                    Self::Unclear
+                }
+            }
+            _ => Self::Needed,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PullOptions {
-    /// Skip the transfer if the local file already has identical content.
+    /// Skip the transfer if the local file is up to date, see [`crate::PushOptions`].
     pub skip_unchanged: bool,
+    pub always_compare_content: bool,
 }
 
 pub struct Client {
@@ -101,6 +142,7 @@ impl Client {
                             path: d.str()?.to_string(),
                             is_dir: d.u8()? == 1,
                             size: d.u64()?,
+                            mtime_ns: d.u64()? as i64,
                         });
                     }
                 }
@@ -134,6 +176,35 @@ impl Client {
 
     pub(crate) fn release(&mut self, control: BoxStream) {
         self.control = Some(control);
+    }
+
+    /// Ask which files the server already has, judging by size and modification time only.
+    pub async fn quick_check(&mut self, files: &[(&str, SourceId)]) -> Result<Vec<QuickCheck>, TransferError> {
+        let mut control = self.acquire().await?;
+        let mut out = Vec::with_capacity(files.len());
+        let mut rest = files;
+        while !rest.is_empty() {
+            let mut msg = Encoder::default();
+            let mut n = 0;
+            for (path, id) in rest {
+                if msg.0.len() + 2 + path.len() + 16 > MAX_CONTROL_FRAME {
+                    break;
+                }
+                msg = msg.str(path).u64(id.size).u64(id.mtime_ns as u64);
+                n += 1;
+            }
+            if n == 0 {
+                return Err(proto("path too long"));
+            }
+            write_frame(&mut control, frame::QUICK_CHECK, &msg.0).await?;
+            match read_reply(&mut control).await? {
+                (frame::QUICK_CHECK_RESULT, r) if r.len() == n => out.extend(r.iter().map(|&b| QuickCheck::from(b))),
+                _ => return Err(proto("bad reply to a quick check")),
+            }
+            rest = &rest[n..];
+        }
+        self.release(control);
+        Ok(out)
     }
 
     /// Ask which files the server already has. Returns one flag per entry, true = up to date.

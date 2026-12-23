@@ -3,21 +3,27 @@
 //! The client sends a batch of requests without waiting for the answers in between, so a batch
 //! costs one round trip rather than two per file.
 
-use super::framing::{append_frame, frame, proto, read_reply, write_all_timed, Decoder, Encoder, MAX_CONTROL_FRAME};
+use super::framing::{
+    append_frame, frame, proto, read_reply, write_all_timed, Decoder, Encoder, FRAME_HEADER, MAX_CONTROL_FRAME,
+};
+use crate::base::FileRange;
 use crate::base::TransferReport;
 use crate::client::Client;
 use crate::error::TransferError;
-use crate::file_io::{apply_metadata, blocking, mode_of, open_part, write_all_at};
-use crate::integrity::{hash_range, Hash};
+use crate::file_io::{apply_metadata, blocking, mode_of};
+use crate::integrity::{hash_part, Hash};
 use crate::paths::{part_path, MAX_PATH_LEN};
 use crate::resume::SourceId;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Largest file sent this way. Leaves room for the path and metadata in a control frame.
 pub const MAX_INLINE: u64 = MAX_CONTROL_FRAME as u64 / 2;
+
+/// First byte of `PUT` and `GET`: more of them follow immediately, and may be answered together.
+pub(crate) const MORE: u8 = 1;
 
 /// A whole file in memory.
 pub(crate) struct Content {
@@ -54,24 +60,52 @@ impl Content {
         Ok(Self { hash, mtime_ns, mode, data: d.0.to_vec() })
     }
 
-    /// Store as `dest` with the same guarantees as any transfer: synced and verified on disk
-    /// before it appears under its name.
-    pub fn store(&self, dest: &Path) -> Result<(), TransferError> {
-        if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
-        }
+    /// Write to the partial file of `dest`, and read it back.
+    fn write_part(&self, dest: &Path) -> Result<File, TransferError> {
         let part = part_path(dest);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+        }
+        let mut file = match opts.open(&part) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(dest.parent().unwrap_or(Path::new("")))?;
+                opts.open(&part)?
+            }
+            r => r?,
+        };
+        file.write_all(&self.data)?;
         let size = self.data.len() as u64;
-        let (file, _) = open_part(&part, size)?;
-        write_all_at(&file, &self.data, 0)?;
-        file.sync_all()?;
-        if hash_range(&file, 0, size)? != self.hash {
+        if hash_part(&file, FileRange::new(0, size), size)? != self.hash {
             return Err(TransferError::IntegrityCheckFailed(format!("{}: content damaged", dest.display())));
         }
         apply_metadata(&file, self.mtime_ns, self.mode);
-        drop(file);
-        Ok(std::fs::rename(&part, dest)?)
+        Ok(file)
     }
+}
+
+/// Store files with the same guarantees as any transfer: each is verified and on disk before it
+/// appears under its name. Doing this for many at once lets the file system write them together.
+pub(crate) fn store_all(items: Vec<(Content, PathBuf)>) -> Vec<Result<(), TransferError>> {
+    let parts: Vec<_> = items.iter().map(|(content, dest)| content.write_part(dest)).collect();
+    parts
+        .into_iter()
+        .zip(&items)
+        .map(|(file, (_, dest))| {
+            let part = part_path(dest);
+            let publish = |file: File| {
+                file.sync_all()?;
+                drop(file);
+                std::fs::rename(&part, dest)
+            };
+            file.and_then(|f| Ok(publish(f)?)).inspect_err(|_| {
+                let _ = std::fs::remove_file(&part);
+            })
+        })
+        .collect()
 }
 
 /// One small file to send or fetch.
@@ -106,7 +140,8 @@ impl Client {
                         if i.remote.len() > MAX_PATH_LEN {
                             return Err(TransferError::PathDenied("path too long".into()));
                         }
-                        let e = Encoder::default().str(&i.remote);
+                        // Until told otherwise, the server waits for more before it acts.
+                        let e = Encoder::default().u8(MORE).str(&i.remote);
                         if !i.push {
                             return Ok(Some((frame::GET, e.0, 0)));
                         }
@@ -118,9 +153,11 @@ impl Client {
         };
         let mut wire = Vec::new();
         let mut sent = Vec::new();
+        let mut last = 0;
         for (i, request) in requests.into_iter().enumerate() {
             match request {
                 Ok(Some((ty, payload, size))) => {
+                    last = wire.len();
                     append_frame(&mut wire, ty, &payload)?;
                     sent.push((i, size));
                 }
@@ -128,23 +165,40 @@ impl Client {
                 Err(e) => out[i] = Some(Err(e)),
             }
         }
+        if sent.is_empty() {
+            return Ok(());
+        }
+        wire[last + FRAME_HEADER] = 0;
         let mut control = self.acquire().await?;
         // Even if writing fails, answers to the first requests may have arrived.
         let written = write_all_timed(&mut control, &wire).await;
-        for (i, mut size) in sent {
-            let result = match (read_reply(&mut control).await, items[i].push) {
-                (Ok((frame::PUT_OK, _)), true) => Ok(()),
-                (Ok((frame::GET_TOO_LARGE, _)), false) => continue,
-                (Ok((frame::GET_FILE, p)), false) => {
-                    let content = Content::decode(Decoder(&p))?;
-                    size = content.data.len() as u64;
-                    let local = items[i].local.clone();
-                    blocking(move || content.store(&local)).await
+        let mut received = Vec::new();
+        let mut done = Vec::new();
+        let answered = async {
+            for (i, size) in sent {
+                match (read_reply(&mut control).await, items[i].push) {
+                    (Ok((frame::PUT_OK, _)), true) => done.push((i, size, Ok(()))),
+                    (Ok((frame::GET_TOO_LARGE, _)), false) => {}
+                    (Ok((frame::GET_FILE, p)), false) => received.push((i, Content::decode(Decoder(&p))?)),
+                    (Ok(_), _) => return Err(proto("unexpected reply to a small file")),
+                    (Err(e @ TransferError::RemoteError(_)), _) => done.push((i, size, Err(e))),
+                    (Err(e), _) => return Err(e),
                 }
-                (Ok(_), _) => return Err(proto("unexpected reply to a small file")),
-                (Err(e @ TransferError::RemoteError(_)), _) => Err(e),
-                (Err(e), _) => return Err(e),
-            };
+            }
+            Ok(())
+        }
+        .await;
+        if !received.is_empty() {
+            let mut sizes = Vec::new();
+            let mut contents = Vec::new();
+            for (i, content) in received {
+                sizes.push((i, content.data.len() as u64));
+                contents.push((content, items[i].local.clone()));
+            }
+            let stored = blocking(move || Ok(store_all(contents))).await?;
+            done.extend(sizes.into_iter().zip(stored).map(|((i, size), r)| (i, size, r)));
+        }
+        for (i, size, result) in done {
             out[i] = Some(result.map(|()| {
                 let elapsed = start.elapsed();
                 TransferReport {
@@ -162,6 +216,7 @@ impl Client {
                 }
             }));
         }
+        answered?;
         written?;
         self.release(control);
         Ok(())

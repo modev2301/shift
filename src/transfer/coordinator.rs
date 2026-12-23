@@ -9,8 +9,8 @@ use super::receiver::{receive_chunk, Buffers};
 use super::sender::{send_range, SendOptions};
 use crate::base::{FileRange, RangeQueue};
 use crate::error::TransferError;
-use crate::file_io::write_all_at;
-use crate::integrity::Hash;
+use crate::file_io::{blocking, start_writeback, write_all_at};
+use crate::integrity::{hash_part, Hash, PartHasher};
 use crate::progress::Progress;
 use crate::transport::Connector;
 use std::fs::File;
@@ -22,7 +22,7 @@ use tokio::task::JoinSet;
 /// Worker failures tolerated without a single range completing in between.
 const MAX_CONSECUTIVE_FAILURES: u32 = 6;
 /// Few enough that the requests always fit in socket buffers while the server is sending.
-const REQUESTS_AHEAD: usize = 64;
+const REQUESTS_AHEAD: usize = 1024;
 const SCALE_INTERVAL: Duration = Duration::from_secs(2);
 /// Extra streams must raise throughput by this factor to justify adding more.
 const SCALE_GAIN: f64 = 1.05;
@@ -36,6 +36,10 @@ pub enum Direction {
 /// One file being transferred.
 pub struct Job {
     pub file: Arc<File>,
+    pub size: u64,
+    /// Hash the ranges, which then have to be those of [`crate::base::plan_ranges`]. Received
+    /// ranges are read back for it. Otherwise their hashes are reported as zeroes.
+    pub hash: bool,
     pub direction: Direction,
     pub progress: Progress,
 }
@@ -53,10 +57,13 @@ impl Job {
             self.progress.add(n);
         };
         match self.direction {
-            Direction::Push(opts) => match send_range(&mut &mut *s, &self.file, range, opts, on_progress).await {
-                Err(e) if e.is_transient() => Err(reported_error(s).await.unwrap_or(e)),
-                r => r,
-            },
+            Direction::Push(opts) => {
+                let hasher = self.hash.then(|| PartHasher::new(range, self.size));
+                match send_range(&mut &mut *s, &self.file, range, opts, hasher, on_progress).await {
+                    Err(e) if e.is_transient() => Err(reported_error(s).await.unwrap_or(e)),
+                    r => Ok(r?.unwrap_or_default()),
+                }
+            }
             Direction::Pull => self.fetch(s, range, on_progress).await,
         }
     }
@@ -97,7 +104,6 @@ impl Job {
         mut on_progress: impl FnMut(u64),
     ) -> Result<Hash, TransferError> {
         let mut bufs = Buffers::default();
-        let mut hasher = blake3::Hasher::new();
         let mut pos = range.start;
         while pos < range.end {
             let (ty, len) =
@@ -109,21 +115,25 @@ impl Job {
             }
             let file = self.file.clone();
             let expected = pos;
-            let (h, returned) =
-                receive_chunk(&mut s, len, FileRange::new(pos, range.end), &mut bufs, move |data, offset| {
-                    if offset != expected {
-                        return Err(proto("data out of order"));
-                    }
-                    write_all_at(&file, data, offset)?;
-                    hasher.update(data);
-                    Ok(hasher)
-                })
-                .await?;
-            hasher = returned;
+            let (h, ()) = receive_chunk(&mut s, len, FileRange::new(pos, range.end), &mut bufs, move |data, offset| {
+                if offset != expected {
+                    return Err(proto("data out of order"));
+                }
+                Ok(write_all_at(&file, data, offset)?)
+            })
+            .await?;
             pos += h.raw_len as u64;
             on_progress(h.raw_len as u64);
         }
-        Ok(*hasher.finalize().as_bytes())
+        if !self.hash {
+            return Ok(Hash::default());
+        }
+        let (file, size) = (self.file.clone(), self.size);
+        blocking(move || {
+            start_writeback(&file, range.start, range.size());
+            hash_part(&file, range, size)
+        })
+        .await
     }
 }
 

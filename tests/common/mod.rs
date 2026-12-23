@@ -158,3 +158,45 @@ async fn relay(a: TcpStream, target: u16, left: Arc<AtomicI64>, cut: Cancellatio
         _ = cut.cancelled() => {}
     }
 }
+
+/// Relays one connection and stops it once, after `limit` bytes in either direction, until
+/// `resume` is notified.
+pub struct Gate {
+    pub port: u16,
+    pub reached: Arc<tokio::sync::Notify>,
+    pub resume: Arc<tokio::sync::Notify>,
+}
+
+impl Gate {
+    pub async fn start(target: u16, limit: usize) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gate = Self {
+            port: listener.local_addr().unwrap().port(),
+            reached: Default::default(),
+            resume: Default::default(),
+        };
+        let (reached, resume) = (gate.reached.clone(), gate.resume.clone());
+        tokio::spawn(async move {
+            let (a, _) = listener.accept().await.unwrap();
+            let b = TcpStream::connect(("127.0.0.1", target)).await.unwrap();
+            let ((mut ar, mut aw), (mut br, mut bw)) = (a.into_split(), b.into_split());
+            let pump = async |r: &mut tokio::net::tcp::OwnedReadHalf, w: &mut tokio::net::tcp::OwnedWriteHalf| {
+                let mut passed = 0;
+                let mut buf = vec![0u8; 64 * 1024];
+                while let Ok(n @ 1..) = r.read(&mut buf).await {
+                    if passed < limit && passed + n >= limit {
+                        reached.notify_one();
+                        resume.notified().await;
+                    }
+                    passed += n;
+                    if w.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = w.shutdown().await;
+            };
+            tokio::join!(pump(&mut ar, &mut bw), pump(&mut br, &mut aw));
+        });
+        gate
+    }
+}

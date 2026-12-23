@@ -31,7 +31,8 @@ impl FileRange {
 /// Depends only on the file size, never on the stream count, so a transfer can be resumed with a
 /// different number of streams.
 pub fn plan_ranges(file_size: u64) -> Vec<FileRange> {
-    let step = MIN_RANGE_SIZE.max(file_size.div_ceil(MAX_RANGES as u64).next_multiple_of(MIB));
+    // A power of two, so that ranges are subtrees of the file's hash (see `integrity`).
+    let step = MIN_RANGE_SIZE.max(file_size.div_ceil(MAX_RANGES as u64).next_power_of_two());
     (0..file_size.div_ceil(step)).map(|i| FileRange::new(i * step, ((i + 1) * step).min(file_size))).collect()
 }
 
@@ -102,6 +103,7 @@ mod tests {
         {
             let r = plan_ranges(size);
             assert!(r.len() <= MAX_RANGES);
+            assert!(r.len() < 2 || r[0].size().is_power_of_two());
             assert!(r.iter().all(|r| r.size() > 0));
             let mut pos = 0;
             for x in &r {

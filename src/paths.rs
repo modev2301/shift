@@ -21,6 +21,11 @@ fn denied(why: &str) -> TransferError {
 /// This defends against malicious *peers*. A local user who can already write inside `root` could
 /// swap in a symlink between this check and the open.
 pub fn resolve_under_root(root: &Path, rel: &str) -> Result<PathBuf, TransferError> {
+    resolve_under_canonical(&root.canonicalize()?, rel)
+}
+
+/// Same, for a root that is canonical already.
+pub(crate) fn resolve_under_canonical(root: &Path, rel: &str) -> Result<PathBuf, TransferError> {
     if rel.is_empty() {
         return Err(denied("empty path"));
     }
@@ -30,8 +35,7 @@ pub fn resolve_under_root(root: &Path, rel: &str) -> Result<PathBuf, TransferErr
     if rel.contains('\0') {
         return Err(denied("NUL byte in path"));
     }
-    let root = root.canonicalize()?;
-    let mut out = root.clone();
+    let mut out = root.to_path_buf();
     for comp in Path::new(rel).components() {
         let name = match comp {
             Component::Normal(n) => n,
@@ -46,7 +50,7 @@ pub fn resolve_under_root(root: &Path, rel: &str) -> Result<PathBuf, TransferErr
         match std::fs::symlink_metadata(&out) {
             Ok(m) if m.file_type().is_symlink() => {
                 let target = out.canonicalize().map_err(|_| denied("dangling symlink"))?;
-                if !target.starts_with(&root) {
+                if !target.starts_with(root) {
                     return Err(denied("symlink leaves the served directory"));
                 }
             }
