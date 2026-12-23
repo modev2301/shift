@@ -171,7 +171,8 @@ fn encrypted_modes() {
         let o = e.run(&["--tls-dir", "certs", "--json", "f", &dest]);
         assert!(o.status.success(), "{}", stderr(&o));
         assert_eq!(reports(&o)[0]["transport"], "tcp+tls");
-        assert!(!e.run(&["f", &dest]).status.success(), "plaintext must be refused");
+        assert!(!e.run(&["f", &dest]).status.success(), "a token is not enough");
+        assert!(!e.run(&["--plaintext", "f", &dest]).status.success());
     }
     let s = e.server(&[]);
     let dest = format!("127.0.0.1:{}:/", s.port);
@@ -179,9 +180,10 @@ fn encrypted_modes() {
     let o = e.run(&["--pin", &shift::utils::to_hex(&print), "--force", "f", &dest]);
     assert!(o.status.success(), "{}", stderr(&o));
     assert!(!e.run(&["--pin", &"0".repeat(64), "--force", "f", &dest]).status.success());
-    let o = e.run(&["--insecure", "--force", "f", &dest]);
-    assert!(o.status.success());
-    assert!(stderr(&o).contains("WARNING"));
+    let o = e.run(&["--json", "--force", "f", &dest]);
+    assert_eq!(reports(&o)[0]["transport"], "tcp+tls", "encrypted by default");
+    let o = e.run(&["--plaintext", "--force", "f", &dest]);
+    assert!(!o.status.success() && stderr(&o).contains("may not allow plaintext"), "{}", stderr(&o));
 }
 
 /// Kill the server process in the middle of a transfer, restart it, and run the command again.
@@ -256,4 +258,28 @@ fn recursive_download_and_ls() {
     ] {
         assert_eq!(e.run(&args).status.code(), Some(1), "{args:?}");
     }
+}
+
+#[test]
+fn login_saves_a_working_token() {
+    let e = Env::new();
+    let s = e.server(&[]);
+    let host = format!("127.0.0.1:{}", s.port);
+    let run = |args: &[&str], input: &str| {
+        use std::io::Write;
+        let mut c = e.cmd(args);
+        c.env_remove("SHIFT_AUTH_TOKEN").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+        child.wait_with_output().unwrap()
+    };
+    let ls = format!("{host}:/");
+    let o = run(&["ls", &ls], "");
+    assert!(!o.status.success() && stderr(&o).contains("shift login"), "{}", stderr(&o));
+    assert!(!run(&["login", &host], "wrong\n").status.success());
+    assert!(!run(&["ls", &ls], "").status.success(), "a wrong token is not saved");
+    assert!(run(&["login", &host], &format!("{TOKEN}\n")).status.success());
+    assert!(run(&["ls", &ls], "").status.success());
+    assert!(run(&["logout", &host], "").status.success());
+    assert!(!run(&["ls", &ls], "").status.success());
 }

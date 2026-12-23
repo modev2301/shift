@@ -97,6 +97,8 @@ impl TryFrom<String> for Access {
 pub struct SecurityConfig {
     /// Shared secret. `SHIFT_AUTH_TOKEN` in the environment takes precedence.
     pub auth_token: String,
+    /// Serve clients that use `--plaintext`.
+    pub allow_plaintext: bool,
     /// Concurrent sessions per client address. A transfer's data streams are not counted.
     pub max_connections_per_ip: usize,
 }
@@ -121,7 +123,7 @@ impl Default for ServerConfig {
 
 impl Default for SecurityConfig {
     fn default() -> Self {
-        Self { auth_token: String::new(), max_connections_per_ip: 10 }
+        Self { auth_token: String::new(), allow_plaintext: false, max_connections_per_ip: 10 }
     }
 }
 
@@ -156,7 +158,11 @@ impl Config {
 
     /// Token from the environment, else from the file.
     pub fn auth_token(&self) -> String {
-        std::env::var(TOKEN_ENV).ok().filter(|t| !t.is_empty()).unwrap_or_else(|| self.security.auth_token.clone())
+        Self::env_token().unwrap_or_else(|| self.security.auth_token.clone())
+    }
+
+    pub fn env_token() -> Option<String> {
+        std::env::var(TOKEN_ENV).ok().filter(|t| !t.is_empty())
     }
 }
 
@@ -175,7 +181,7 @@ fn unknown_keys(table: &toml::Table) -> Vec<String> {
                 "allowed_extensions",
             ],
             "client" => &["enable_compression", "parallel_streams"],
-            "security" => &["auth_token", "max_connections_per_ip"],
+            "security" => &["auth_token", "allow_plaintext", "max_connections_per_ip"],
             _ => return None,
         })
     };

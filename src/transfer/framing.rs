@@ -64,6 +64,13 @@ pub mod frame {
     pub const MANIFEST: u8 = 30;
     /// S->C: one byte per file, 1 = already have it.
     pub const MANIFEST_RESULT: u8 = 31;
+    /// C->S, during a push or pull: describe the chunks of your version.
+    pub const SIGN: u8 = 50;
+    pub const SIGNATURE: u8 = 51;
+    pub const SIGNATURE_END: u8 = 52;
+    /// C->S, during a push: copy these parts from the old version.
+    pub const COPY: u8 = 53;
+    pub const COPY_OK: u8 = 54;
     /// C->S: a whole small file.
     pub const PUT: u8 = 25;
     pub const PUT_OK: u8 = 26;
@@ -467,9 +474,9 @@ pub async fn client_handshake<S: Stream + ?Sized>(
     // impostor could simply claim that no token is needed.
     let key = match method {
         METHOD_MTLS if channel.mutual_tls => None,
-        METHOD_TOKEN => Some(key.ok_or_else(|| {
-            TransferError::AuthFailed("the server requires a token: set security.auth_token or SHIFT_AUTH_TOKEN".into())
-        })?),
+        METHOD_TOKEN => Some(
+            key.ok_or_else(|| TransferError::AuthFailed("no token for this server; run `shift login HOST`".into()))?,
+        ),
         _ => return Err(TransferError::AuthFailed("server offered no acceptable authentication".into())),
     };
     let mut msg = [0u8; PROOF_LEN + 16];

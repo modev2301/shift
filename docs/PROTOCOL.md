@@ -5,8 +5,8 @@ Implemented in `src/transfer/`.
 ## Connections
 
 The server uses one TCP port. It looks at the first byte: a TLS
-handshake is answered with TLS, anything else is treated as plaintext, which servers running with
-`--tls` refuse.
+handshake is answered with TLS, anything else is treated as plaintext, which servers refuse
+unless `security.allow_plaintext` is set.
 
 A *stream* is a TCP connection or a TLS connection. Both behave
 identically from here on. A client opens one **control** stream per session, which carries any
@@ -38,7 +38,9 @@ seconds.
 
 | Request | Reply |
 |---|---|
-| `PUSH` path, size u64, flags u8, blake3 [32], mtime u64, mode u16 | `PUSH_SKIP`, or `PUSH_READY` transfer_id [16], has_partial u8 |
+| `PUSH` path, size u64, flags u8, blake3 [32], mtime u64, mode u16 | `PUSH_SKIP`, or `PUSH_READY` transfer_id [16], has_partial u8, old_size u64 |
+| `SIGN` average u64 | `SIGNATURE` (length u32, blake3 [32])* repeatedly, then `SIGNATURE_END` |
+| `COPY` (new_offset u64, old_offset u64, length u64)* | `COPY_OK` |
 | `VERIFY` (start u64, end u64, blake3 [32])* | `VERIFY_RESULT` one byte per range |
 | `FINISH` blake3 [32] | `FINISH_OK` or `HASH_MISMATCH` |
 | `PULL` path, flags u8, size u64, blake3 [32] | `PULL_SKIP`, or `PULL_INFO` transfer_id [16], size u64, mtime u64, mode u16 |
@@ -86,6 +88,22 @@ without a completed range.
 Without `--streams`, a transfer starts with 4 to 16 streams depending on size (at most 8 if the
 round trip exceeds 60 ms) and adds half as many again every two seconds, up to four times the
 initial number, as long as that raises throughput by 5%.
+
+## Changed files
+
+If the receiver has an older version of a file, and both versions have at least 1 MiB, the client
+compares them. It does so if the round trip takes 2 ms or more, or with `--delta`.
+
+Both sides cut their version into chunks of 64 KiB to 1 MiB on average. A chunk ends where a rolling
+hash of the last 64 bytes has its top bits zero, so boundaries move along with the content. `SIGN`
+asks the server for the lengths and hashes of its chunks. For a push, the client then has the server
+copy known chunks from the old version to the partial file with `COPY`; for a pull, it copies them
+itself. What is left is transferred as ranges. If less than an eighth can be reused, the file is
+sent as usual.
+
+`old_size` is 0 if there is no older version, or if clients may not read from the server. The old
+version stays in place until the new one is verified. Such a transfer is not checkpointed: after an
+interruption, the comparison starts over.
 
 ## Integrity
 

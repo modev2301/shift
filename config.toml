@@ -25,4 +25,5 @@ enable_compression = false
 # The server refuses to start while this is empty, unless --tls is used.
 # Generate one with: openssl rand -hex 32
 auth_token = ""
+allow_plaintext = false             # serve clients that use --plaintext
 max_connections_per_ip = 10         # concurrent sessions per client address

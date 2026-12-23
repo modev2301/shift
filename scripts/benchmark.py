@@ -5,6 +5,7 @@
     scripts/benchmark.py --size-mib 2048 --runs 3                       # loopback
     scripts/benchmark.py --files 2000 --file-kib 16                     # a directory of small files
     sudo scripts/benchmark.py --size-mib 100 --delay-ms 20 --loss 0.001 --mbit 200
+    scripts/benchmark.py --size-mib 1024 --edited                       # update an older version
 
 Files live in /dev/shm, so storage is not measured, and contain random data, so compression does
 not help anyone. CPU is user+system seconds of client and server together. RSS is the peak of the
@@ -132,17 +133,17 @@ class Bench:
     def start_shift(self):
         w = self.work
         binary = Path(self.args.shift).resolve()
-        (w / "config.toml").write_text(f"[server]\nport = 2300\noutput_directory = '{self.dst}'\n[security]\nauth_token = 'benchmark-token-benchmark'\n")
+        (w / "config.toml").write_text(f"[server]\nport = 2300\noutput_directory = '{self.dst}'\n[security]\nauth_token = 'benchmark-token-benchmark'\nallow_plaintext = true\n")
         self.env = {**os.environ, "HOME": str(w)}
         self.spawn([binary, "tls-keygen", w / "certs", "--san", self.host], []).wait()
         plain = self.spawn([binary, "server", "-c", w / "config.toml"], self.server_ns, env=self.env)
         (w / "tls.toml").write_text((w / "config.toml").read_text().replace("2300", "2301"))
         tls = self.spawn([binary, "server", "-c", w / "tls.toml", "--tls-dir", w / "certs"], self.server_ns, env=self.env)
-        base = [binary, "-c", w / "config.toml", "--force", "--json", *(["-r"] if self.args.files else [])]
+        base = [binary, "-c", w / "config.toml", "--force", "--json", *(["--delta"] if self.args.delta else []), *(["-r"] if self.args.files else [])]
         to = "/" if self.args.files else "/out.bin"
         secure = [*base, "--tls-dir", w / "certs"]
         return [
-            ("shift (plaintext)", [*base, self.src, f"{self.host}:2300:{to}"], plain),
+            ("shift (plaintext)", [*base, "--plaintext", self.src, f"{self.host}:2300:{to}"], plain),
             ("shift --tls", [*secure, self.src, f"{self.host}:2301:{to}"], tls),
         ]
 
@@ -156,7 +157,7 @@ class Bench:
             opts = f"-i {self.work}/user -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
             out.append(("scp", ["scp", *r, "-q", "-P", "2222", *opts.split(), self.src, f"{user}@{self.host}:{dest}"], sshd))
             if shutil.which("rsync"):
-                out.append(("rsync (ssh)", ["rsync", *r, "-W", "-e", f"ssh -p 2222 {opts}", self.src, f"{user}@{self.host}:{dest}"], sshd))
+                out.append(("rsync (ssh)", ["rsync", *r, *(["--no-whole-file"] if self.args.edited else ["-W"]), "-e", f"ssh -p 2222 {opts}", self.src, f"{user}@{self.host}:{dest}"], sshd))
             if shutil.which("rclone"):
                 remote = f":sftp,host={self.host},port=2222,user={user},key_file={self.work}/user,shell_type=unix:{self.out}"
                 out.append(("rclone (sftp)", ["rclone", "copy" if r else "copyto", "--config", "/dev/null", "--ignore-times", self.src, remote], sshd))
@@ -166,9 +167,25 @@ class Bench:
         files = self.out.iterdir() if self.args.files else [self.out]
         return sum(f.stat().st_size for f in files)
 
+    def edit(self):
+        self.old = self.work / "old.bin"
+        self.src.rename(self.old)
+        # In small pieces: children would inherit this process's peak memory use.
+        with open(self.old, "rb") as old, open(self.src, "wb") as new:
+            for i in range(self.args.size_mib):
+                block = bytearray(old.read(1 << 20))
+                if i % max(1, self.args.size_mib // 10) == 0:
+                    block[12345] ^= 1
+                if i == self.args.size_mib // 2:
+                    new.write(os.urandom(100_000))
+                new.write(block)
+        self.total += 100_000
+
     def measure(self, cmd, server):
         for old in self.dst.iterdir():
             shutil.rmtree(old) if old.is_dir() else old.unlink()
+        if self.args.edited:
+            shutil.copy(self.old, self.out)
         before = cpu_seconds(server.pid)
         start = time.monotonic()
         p = subprocess.Popen([str(c) for c in [*self.client_ns, *cmd]], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -203,6 +220,9 @@ class Bench:
                 for _ in range(a.size_mib):
                     f.write(os.urandom(1 << 20))
             what = f"{a.size_mib} MiB"
+            if a.edited:
+                self.edit()
+                what += " with about 10 changed bytes and 100 kB inserted, replacing the older version,"
         link = f"{a.delay_ms} ms one-way delay, {a.loss:.2%} loss, {a.mbit} Mbit/s ({self.setup_link()}), TCP {a.cc}" if self.wan else "loopback"
         print(f"{what} of random data, {link}, {os.cpu_count()} CPUs, median of {a.runs}\n")
         print("| Tool | MiB/s | seconds | CPU s | peak RSS MiB |\n|---|---:|---:|---:|---:|")
@@ -240,6 +260,8 @@ def main():
     p.add_argument("--size-mib", type=int, default=1024)
     p.add_argument("--files", type=int, default=0, help="copy a directory of this many files instead of one file")
     p.add_argument("--file-kib", type=int, default=16)
+    p.add_argument("--edited", action="store_true", help="the destination has a slightly different version already")
+    p.add_argument("--delta", action="store_true", help="pass --delta to shift")
     p.add_argument("--runs", type=int, default=3)
     p.add_argument("--delay-ms", type=float, help="one-way delay; enables WAN mode")
     p.add_argument("--loss", type=float, default=0.001, help="fraction of packets lost, each way")

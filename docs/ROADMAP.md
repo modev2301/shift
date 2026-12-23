@@ -2,7 +2,8 @@
 
 Not implemented, roughly in order of usefulness:
 
-- **Delta transfer.** A changed file is sent again in full.
+- **An independent security audit.**
+- **Packages** for Homebrew, apt, winget and others.
 - **Several tokens with different rights.** `server.access` applies to all clients alike.
 - **Mirroring**: deleting what no longer exists at the source.
 - **Symlinks and empty directories** are not copied.

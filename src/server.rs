@@ -13,6 +13,7 @@ use crate::integrity::{hash_range, Hash};
 use crate::paths::{part_path, resolve_under_root, MAX_PATH_LEN};
 use crate::resume::SourceId;
 use crate::tls::{self, Fingerprint};
+use crate::transfer::delta;
 use crate::transfer::framing::*;
 use crate::transfer::inline::Content;
 use crate::transfer::pull::{PULL_CHECK, PULL_COMPRESS};
@@ -50,7 +51,9 @@ pub struct ServerOptions {
     pub auth_token: String,
     /// Accept the public default token. For local development only.
     pub allow_default_token: bool,
-    /// Require mutual TLS with the certificates in this directory, and refuse plaintext.
+    /// Serve unencrypted connections too. Has no effect with `tls_dir`.
+    pub allow_plaintext: bool,
+    /// Require mutual TLS with the certificates in this directory.
     pub tls_dir: Option<PathBuf>,
     /// Where the self-signed identity is kept when `tls_dir` is unset.
     pub state_dir: PathBuf,
@@ -71,6 +74,7 @@ impl ServerOptions {
             root: root.into(),
             auth_token: auth_token.into(),
             allow_default_token: false,
+            allow_plaintext: false,
             tls_dir: None,
             state_dir: state_dir.into(),
             access: Access::default(),
@@ -93,6 +97,7 @@ impl ServerOptions {
             listen: (ip, s.port).into(),
             access: s.access,
             max_sessions: s.max_clients,
+            allow_plaintext: config.security.allow_plaintext,
             max_sessions_per_ip: config.security.max_connections_per_ip,
             max_file_size: s.max_file_size,
             allowed_extensions: s.allowed_extensions.clone(),
@@ -224,7 +229,8 @@ struct State {
     root: PathBuf,
     key: Option<AuthKey>,
     /// Plaintext connections are refused.
-    require_tls: bool,
+    mutual_tls: bool,
+    allow_plaintext: bool,
     access: Access,
     max_file_size: u64,
     allowed_extensions: Option<HashSet<String>>,
@@ -307,7 +313,8 @@ impl Server {
         let state = State {
             root,
             key: token.as_deref().map(AuthKey::new),
-            require_tls: opts.tls_dir.is_some(),
+            mutual_tls: opts.tls_dir.is_some(),
+            allow_plaintext: opts.allow_plaintext && opts.tls_dir.is_none(),
             access: opts.access,
             max_file_size: opts.max_file_size.unwrap_or(MAX_FILE_SIZE).min(MAX_FILE_SIZE),
             allowed_extensions: extensions
@@ -361,7 +368,7 @@ impl Server {
 
 async fn serve_tcp(state: Arc<State>, stream: TcpStream, ip: IpAddr, acceptor: tokio_rustls::TlsAcceptor, slot: Slot) {
     tune_tcp(&stream);
-    let require_tls = state.require_tls;
+    let (mutual_tls, allow_plaintext) = (state.mutual_tls, state.allow_plaintext);
     let secure = async {
         let mut first = [0u8; 1];
         if stream.peek(&mut first).await? == 0 {
@@ -369,15 +376,15 @@ async fn serve_tcp(state: Arc<State>, stream: TcpStream, ip: IpAddr, acceptor: t
         }
         let mut channel = Channel { binding: [0; 32], mutual_tls: false };
         if first[0] != TLS_HANDSHAKE {
-            if require_tls {
+            if !allow_plaintext {
                 return Err(TransferError::Tls("plaintext connection refused".into()));
             }
             return Ok(Some((Box::new(stream) as BoxStream, channel)));
         }
         let stream = acceptor.accept(stream).await?;
         channel.binding = tls_binding(stream.get_ref().1)?;
-        // The verifier in use when TLS is required accepts only clients with a valid certificate.
-        channel.mutual_tls = require_tls;
+        // The verifier in use with mutual TLS accepts only clients with a valid certificate.
+        channel.mutual_tls = mutual_tls;
         Ok(Some((Box::new(stream) as BoxStream, channel)))
     };
     match tokio::time::timeout(HANDSHAKE_TIMEOUT, secure).await {
@@ -554,7 +561,7 @@ async fn serve_push(state: &Arc<State>, s: &mut BoxStream, request: &[u8], ip: I
 
     enum Prepared {
         Have,
-        Need { file: File, existed: bool, dest: PathBuf, reservation: Reservation },
+        Need { file: File, existed: bool, old: Option<(File, u64)>, dest: PathBuf, reservation: Reservation },
     }
     let prepare = {
         let (state, name) = (state.clone(), name.clone());
@@ -566,21 +573,28 @@ async fn serve_push(state: &Arc<State>, s: &mut BoxStream, request: &[u8], ip: I
             }
             let reservation = state.reserve(&dest)?;
             std::fs::create_dir_all(dest.parent().unwrap_or(&state.root))?;
+            // The older version of the file, if any. Its signature is information about it.
+            let old = File::open(&dest).ok().filter(|_| state.access.read);
+            let old = old.and_then(|f| f.metadata().ok().filter(|m| m.is_file()).map(|m| (f, m.len())));
             let (file, existed) = open_part(&part_path(&dest), size)?;
-            Ok(Prepared::Need { file, existed, dest, reservation })
+            Ok(Prepared::Need { file, existed, old, dest, reservation })
         })
     };
-    let (file, existed, dest, reservation) = match with_keepalive(s, async { Ok(prepare.await) }).await? {
+    let (file, existed, old, dest, reservation) = match with_keepalive(s, async { Ok(prepare.await) }).await? {
         Err(e) => return Ok(Err(e)),
         Ok(Prepared::Have) => {
             info!(%ip, file = ?name, "unchanged");
             return Ok(Ok(write_frame(s, frame::PUSH_SKIP, &[]).await?));
         }
-        Ok(Prepared::Need { file, existed, dest, reservation }) => (file, existed, dest, reservation),
+        Ok(Prepared::Need { file, existed, old, dest, reservation }) => (file, existed, old, dest, reservation),
     };
 
     let reg = state.register(Transfer::new(Kind::Push, file, size))?;
-    write_frame(s, frame::PUSH_READY, &Encoder::default().raw(&reg.id).u8(existed as u8).0).await?;
+    let old_size = old.as_ref().map_or(0, |(_, size)| *size);
+    let old = old.map(|(f, _)| Arc::new(f));
+    let mut copied_to = 0;
+    let ready = Encoder::default().raw(&reg.id).u8(existed as u8).u64(old_size);
+    write_frame(s, frame::PUSH_READY, &ready.0).await?;
     let mut bufs = Buffers::default();
     let expected: Hash = loop {
         let (ty, len) = read_header(s).await?.ok_or_else(|| proto(format!("client left while sending {name:?}")))?;
@@ -594,6 +608,18 @@ async fn serve_push(state: &Arc<State>, s: &mut BoxStream, request: &[u8], ip: I
                 });
                 let ok: Vec<u8> = with_keepalive(s, verify).await?;
                 write_frame(s, frame::VERIFY_RESULT, &ok).await?;
+            }
+            frame::SIGN => {
+                let old = old.clone().ok_or_else(|| proto("no older version"))?;
+                serve_sign(s, old, old_size, len).await?;
+            }
+            frame::COPY => {
+                let old = old.clone().ok_or_else(|| proto("no older version"))?;
+                let copies = delta::decode_copies(&read_payload(s, len).await?, &mut copied_to, size, old_size)?;
+                let t = reg.transfer.clone();
+                let copy = blocking(move || delta::copy_ranges(&old, &copies, |data, offset| t.write(data, offset)));
+                with_keepalive(s, copy).await?;
+                write_frame(s, frame::COPY_OK, &[]).await?;
             }
             frame::FINISH => break Decoder(&read_payload(s, len).await?).array()?,
             _ => return Err(proto(format!("unexpected message {ty} during push"))),
@@ -625,6 +651,15 @@ async fn serve_push(state: &Arc<State>, s: &mut BoxStream, request: &[u8], ip: I
         write_frame(s, frame::HASH_MISMATCH, &[]).await?;
     }
     Ok(Ok(()))
+}
+
+async fn serve_sign(s: &mut BoxStream, file: Arc<File>, size: u64, len: usize) -> Result<(), TransferError> {
+    let average = delta::decode_sign(&read_payload(s, len).await?, size)?;
+    let chunks = with_keepalive(s, blocking(move || delta::chunk_file(&file, size, average))).await?;
+    for part in delta::encode_signature(&chunks) {
+        write_frame(s, frame::SIGNATURE, &part).await?;
+    }
+    write_frame(s, frame::SIGNATURE_END, &[]).await
 }
 
 async fn serve_put(state: &Arc<State>, s: &mut BoxStream, request: &[u8], ip: IpAddr) -> Served {
@@ -719,6 +754,7 @@ async fn serve_pull(state: &Arc<State>, s: &mut BoxStream, request: &[u8], ip: I
         let (ty, len) = read_header(s).await?.ok_or_else(|| proto(format!("client left while pulling {name:?}")))?;
         match ty {
             frame::REQUEST => serve_request(&reg.transfer, opts, s, len).await?,
+            frame::SIGN => serve_sign(s, reg.transfer.file.clone(), source.size, len).await?,
             frame::PULL_DONE if len == 0 => break,
             _ => return Err(proto(format!("unexpected message {ty} during pull"))),
         }

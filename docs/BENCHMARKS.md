@@ -6,7 +6,7 @@ random data, so compression helps nobody. CPU is client plus server. RSS is the 
 process.
 
 Shift hashes the whole file on both sides (BLAKE3) and publishes it atomically. scp does neither.
-rsync runs with `-W` (no delta algorithm).
+rsync runs with `-W` (no delta algorithm), except when updating a changed file.
 
 No physical LAN or WAN was measured, and only uploads were.
 
@@ -26,6 +26,9 @@ python3 scripts/benchmark.py --size-mib 1024 --runs 3
 | rclone (sftp) | 291 | 3.52 | 6.77 | 69 |
 | iperf3 -P 1 (network only) | 2379 | | | |
 | iperf3 -P 8 (network only) | 12218 | | | |
+
+The statically linked Linux binary that the release workflow builds (musl) is about 15% slower than
+this on loopback.
 
 ## Emulated WAN
 
@@ -100,6 +103,27 @@ shift, unlike the others, syncs every file to disk:
 | scp | 25.2 | 3.10 | 2.85 | 17 |
 | rsync (ssh) | 146.2 | 0.53 | 0.74 | 17 |
 | rclone (sftp) | 9.7 | 8.01 | 25.82 | 55 |
+
+### A changed file
+
+The destination has a version of the file from before about 10 single bytes were changed and 100 kB
+inserted in the middle. Same link, shift with BBR and rsync with CUBIC, 5 runs:
+
+```bash
+sudo python3 scripts/benchmark.py --edited --size-mib 64 --runs 5 --delay-ms 20 --loss 0.001 --mbit 200
+```
+
+| Tool | 64 MiB: seconds | CPU s | 512 MiB: seconds | CPU s |
+|---|---:|---:|---:|---:|
+| shift (plaintext) | 0.72 | 0.40 | 1.73 | 2.53 |
+| shift --tls | 0.79 | 0.41 | 1.68 | 2.65 |
+| rsync (ssh) | 1.22 | 0.21 | 1.58 | 0.88 |
+
+With large files, rsync is slightly faster and uses a third of the CPU time. Shift reads the
+finished file back to verify it.
+
+On loopback, comparing (`--delta`) takes 1.8 s for 1 GiB, and sending everything 0.9 s. That is why
+shift compares only on slower networks.
 
 ## Why there is no QUIC
 

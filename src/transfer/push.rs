@@ -1,9 +1,10 @@
 //! Client side of an upload.
 
 use super::coordinator::{self, Direction, Job, Plan, StreamStats};
+use super::delta::{self, NewIs};
 use super::framing::{encode_ranges, frame, proto, read_reply, write_frame, Decoder, Encoder};
 use super::sender::SendOptions;
-use crate::base::{plan_ranges, FileRange, TransferReport, TransferStatus};
+use crate::base::{plan_ranges, FileRange, TransferReport, TransferStatus, MIN_RANGE_SIZE};
 use crate::client::Client;
 use crate::config::MAX_STREAMS;
 use crate::error::TransferError;
@@ -72,7 +73,7 @@ impl Client {
             transport: self.transport_name(),
             ..Default::default()
         };
-        let (transfer_id, has_partial) = match read_reply(&mut control).await {
+        let (transfer_id, has_partial, old_size) = match read_reply(&mut control).await {
             Ok((frame::PUSH_SKIP, _)) => {
                 self.release(control);
                 // The checkpoint of an earlier attempt is of no more use.
@@ -83,7 +84,7 @@ impl Client {
             }
             Ok((frame::PUSH_READY, p)) => {
                 let mut d = Decoder(&p);
-                (d.array::<16>()?, d.u8()? == 1)
+                (d.array::<16>()?, d.u8()? == 1, d.u64()?)
             }
             Ok(_) => return Err(proto("unexpected reply to PUSH")),
             Err(e @ TransferError::RemoteError(_)) => {
@@ -118,6 +119,17 @@ impl Client {
         }
         report.ranges_total = plan.len();
         report.ranges_resumed = plan.len() - todo.len();
+        // Continuing an interrupted transfer takes precedence.
+        if report.ranges_resumed == 0 && delta::is_worth_trying(self.opts.delta, self.rtt, size, old_size) {
+            if let Some(d) = delta::compare(&mut control, file.clone(), size, old_size, NewIs::Local).await? {
+                delta::request_copies(&mut control, &d.copies).await?;
+                todo = d.gaps;
+                report.ranges_total = todo.len();
+                report.bytes_reused = size - todo.iter().map(FileRange::size).sum::<u64>();
+                // The old version stays in place, so another attempt can start with it again.
+                checkpoint.take().map(Checkpoint::delete).transpose()?;
+            }
+        }
 
         // Without --update the hash is computed while the data is being sent.
         let hash_task = known.is_none().then(|| tokio::spawn(hash_all()));
@@ -180,12 +192,18 @@ impl Client {
     ) -> Result<StreamStats, TransferError> {
         let initial = match self.opts.streams {
             Some(n) => n.clamp(1, MAX_STREAMS),
+            // One stream is enough for a few scattered changes.
+            None if todo.iter().map(FileRange::size).sum::<u64>() <= MIN_RANGE_SIZE => 1,
             None => initial_streams(report.file_size, report.rtt_ms),
         }
         .min(todo.len());
         report.streams_initial = initial.max(1);
         report.streams_peak = report.streams_initial;
         if initial <= 1 {
+            if let Direction::Pull = job.direction {
+                job.fetch_all(&mut **control, todo, on_done).await?;
+                return Ok(StreamStats { peak: 1, failures: 0 });
+            }
             for range in todo {
                 let hash = job.run(&mut **control, range, &mut 0).await?;
                 on_done(range, hash);

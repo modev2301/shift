@@ -21,6 +21,8 @@ use tokio::task::JoinSet;
 
 /// Worker failures tolerated without a single range completing in between.
 const MAX_CONSECUTIVE_FAILURES: u32 = 6;
+/// Few enough that the requests always fit in socket buffers while the server is sending.
+const REQUESTS_AHEAD: usize = 64;
 const SCALE_INTERVAL: Duration = Duration::from_secs(2);
 /// Extra streams must raise throughput by this factor to justify adding more.
 const SCALE_GAIN: f64 = 1.05;
@@ -63,9 +65,37 @@ impl Job {
         &self,
         mut s: &mut S,
         range: FileRange,
+        on_progress: impl FnMut(u64),
+    ) -> Result<Hash, TransferError> {
+        request(&mut s, range).await?;
+        self.receive(s, range, on_progress).await
+    }
+
+    /// Download ranges one after the other on one stream, requesting ahead to avoid a round trip
+    /// for each.
+    pub async fn fetch_all<S: Stream + ?Sized>(
+        &self,
+        mut s: &mut S,
+        ranges: Vec<FileRange>,
+        mut on_done: impl FnMut(FileRange, Hash),
+    ) -> Result<(), TransferError> {
+        let mut requested = 0;
+        for (i, &range) in ranges.iter().enumerate() {
+            while requested < ranges.len().min(i + REQUESTS_AHEAD) {
+                request(&mut s, ranges[requested]).await?;
+                requested += 1;
+            }
+            on_done(range, self.receive(s, range, |n| self.progress.add(n)).await?);
+        }
+        Ok(())
+    }
+
+    async fn receive<S: Stream + ?Sized>(
+        &self,
+        mut s: &mut S,
+        range: FileRange,
         mut on_progress: impl FnMut(u64),
     ) -> Result<Hash, TransferError> {
-        write_frame(&mut s, frame::REQUEST, &Encoder::default().u64(range.start).u64(range.end).0).await?;
         let mut bufs = Buffers::default();
         let mut hasher = blake3::Hasher::new();
         let mut pos = range.start;
@@ -95,6 +125,10 @@ impl Job {
         }
         Ok(*hasher.finalize().as_bytes())
     }
+}
+
+async fn request<S: Stream + ?Sized>(mut s: &mut S, r: FileRange) -> Result<(), TransferError> {
+    write_frame(&mut s, frame::REQUEST, &Encoder::default().u64(r.start).u64(r.end).0).await
 }
 
 /// After a failed write: the reason the server gave before it hung up, if it gave one.

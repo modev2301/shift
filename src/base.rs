@@ -76,6 +76,8 @@ pub struct TransferReport {
     pub error: Option<String>,
     /// Bytes of file content sent in this run (0 when skipped; excludes resumed ranges).
     pub bytes: u64,
+    /// Bytes taken from an older version of the file at the destination.
+    pub bytes_reused: u64,
     pub file_size: u64,
     pub duration_ms: u64,
     /// MiB per second over `bytes`.

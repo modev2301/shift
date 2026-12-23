@@ -1,0 +1,75 @@
+name: Release
+
+# Pushing a tag such as v0.2.0 builds the binaries and creates a draft release with them.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch: # builds without releasing
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --locked --release --target ${{ matrix.target }}
+      # The other macOS architecture and musl are not covered by the CI workflow.
+      - run: cargo test --locked --target ${{ matrix.target }}
+        if: matrix.target != 'x86_64-apple-darwin'
+      - name: Package
+        run: |
+          mkdir dist
+          name=shift-${{ matrix.target }}
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z a "dist/$name.zip" "./target/${{ matrix.target }}/release/shift.exe"
+          else
+            tar -czf "dist/$name.tar.gz" -C "target/${{ matrix.target }}/release" shift
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check that the tag matches the version
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: cd dist && sha256sum shift-* > SHA256SUMS
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/shift-*
+      - run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes dist/*
+        env:
+          GH_TOKEN: ${{ github.token }}

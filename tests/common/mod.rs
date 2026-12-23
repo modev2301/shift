@@ -43,6 +43,7 @@ impl TestServer {
         let mut opts = ServerOptions::new(dir.path().join("root"), TOKEN, dir.path().join("state"));
         opts.listen = "127.0.0.1:0".parse().unwrap();
         opts.max_sessions_per_ip = 100;
+        opts.allow_plaintext = true;
         configure(&mut opts);
         let server = Server::bind(opts).unwrap();
         let (port, fingerprint) = (server.local_addr().unwrap().port(), server.fingerprint());

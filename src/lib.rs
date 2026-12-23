@@ -23,6 +23,7 @@ pub mod batch;
 pub mod client;
 pub mod compression;
 pub mod config;
+pub mod credentials;
 pub mod error;
 pub mod file_io;
 pub mod integrity;

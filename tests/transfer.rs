@@ -421,3 +421,49 @@ async fn batches_survive_a_session_limit() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_differences_are_sent() {
+    let s = TestServer::start(|_| {});
+    let local = tempfile::tempdir().unwrap();
+    let opts = |streams| TransferOptions { delta: Some(true), streams, ..Default::default() };
+    let old = noise(60 * MIB, 1);
+    // Many small changes, one inserted block, and data appended.
+    let mut new = old.clone();
+    new.iter_mut().step_by(5 * MIB).for_each(|b| *b ^= 1);
+    new.splice(30 * MIB..30 * MIB, noise(100_000, 2));
+    new.extend(noise(MIB, 3));
+    let big_change = [&old[..20 * MIB], &noise(40 * MIB, 4)].concat();
+    for (new, limit) in [(&new, 8 * MIB), (&big_change, 41 * MIB), (&old[..2 * MIB].to_vec(), MIB / 2)] {
+        for streams in [None, Some(1), Some(4)] {
+            let mut c = client(s.port, None, opts(streams)).await.unwrap();
+            let src = write(local.path(), "src", new);
+            write(&s.root(), "f", &old);
+            let r = c.push(&src, "f", CHECK).await.unwrap();
+            assert!(r.bytes <= limit as u64 && r.bytes + r.bytes_reused == new.len() as u64, "{r:?}");
+            assert!(&std::fs::read(s.root().join("f")).unwrap() == new);
+
+            let dst = write(local.path(), "dst", &old);
+            let r = c.pull("f", &dst).await.unwrap();
+            assert!(r.bytes <= limit as u64 && r.bytes + r.bytes_reused == new.len() as u64, "{r:?}");
+            assert!(&std::fs::read(&dst).unwrap() == new);
+        }
+    }
+    assert_eq!(listing(local.path()), ["dst", "src"]);
+    assert_eq!(listing(&s.root()), ["f"]);
+
+    // Nothing in common, switched off, and a server that must not reveal what it has.
+    let src = write(local.path(), "src", &noise(60 * MIB, 9));
+    let mut c = client(s.port, None, opts(None)).await.unwrap();
+    assert_eq!(c.push(&src, "f", CHECK).await.unwrap().bytes_reused, 0);
+    write(&s.root(), "f", &old);
+    let src = write(local.path(), "src", &new);
+    let off = TransferOptions { delta: Some(false), ..Default::default() };
+    let r = client(s.port, None, off).await.unwrap().push(&src, "f", CHECK).await.unwrap();
+    assert_eq!(r.bytes_reused, 0);
+    let s = TestServer::start(|o| o.access.read = false);
+    write(&s.root(), "f", &old);
+    let r = client(s.port, None, opts(None)).await.unwrap().push(&src, "f", CHECK).await.unwrap();
+    assert_eq!(r.bytes_reused, 0);
+    assert!(std::fs::read(s.root().join("f")).unwrap() == new);
+}

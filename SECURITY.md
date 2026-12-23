@@ -8,18 +8,21 @@ public issues.
 
 | Mode | Client authenticated by | Server authenticated by | Encrypted |
 |---|---|---|---|
-| default | token | token | **no** |
+| default | token | token | yes |
 | `--pin FINGERPRINT` | token | pinned certificate and token | yes |
 | `--tls` (mutual TLS) | certificate | certificate (CA and host name) | yes |
-| `--insecure` | token | token only | yes |
+| `--plaintext` (servers refuse it by default) | token | token | **no** |
 
 - **Every operation requires authentication.** Nothing but a fixed-size handshake is processed
   before. The server does not start without a token or `--tls`, nor with the public default token
   (except with `--allow-default-token`).
 - **The token is never transmitted.** Both sides prove knowledge of it with an HMAC over fresh
-  nonces, bound to the TLS session if there is one.
-- **No silent downgrade.** If TLS was requested and cannot be set up, both client and server exit
-  with an error, never falling back to plaintext. A server running with `--tls` refuses plaintext.
+  nonces and a value exported from the TLS session.
+- **Interception is detected without certificates.** By default the client does not check the
+  server's certificate. Someone in the middle has a different TLS session with each side, so a proof
+  made for one is useless in the other, and the connection ends before any request is sent. This is
+  as strong as the token; see below.
+- **No silent downgrade.** Client and server never fall back to plaintext.
 - **Paths are confined to the server's directory.** Absolute paths, `..`, NUL bytes, and symlinks
   that lead outside are refused, for reading and writing alike. Clients apply the same rules to file
   names a server sends them.
@@ -29,12 +32,13 @@ public issues.
 
 ## What is not protected
 
-- **The default mode is not confidential, and not safe from active attackers.** Anyone on the path
-  can read the files, and could take over an authenticated connection and alter its data. The
-  handshake also lets them test guesses for the token offline: use a long random one, such as the
-  one generated on first start. Use `--pin` or `--tls` on any network you do not trust.
-- **`--insecure`** encrypts but skips the certificate check. An interceptor who does not know the
-  token cannot complete the handshake; the protection is then only as good as the token.
+- **Weak tokens.** Someone who impersonates the server, or connects to it, cannot get the token, but
+  an impersonator receives a proof against which to test guesses offline. The generated token has
+  far too much entropy for that. A password someone made up may not. `--pin` and `--tls` prevent it.
+- **`--plaintext`** is not confidential, and not safe from active attackers: they could take over an
+  authenticated connection and alter its data. Eavesdroppers can test guesses for the token too.
+- **Tokens saved by `shift login`** are stored unencrypted, in a file only the user can read
+  (`credentials.toml` in shift's state directory; on Windows, protected by the profile directory).
 - **All clients are equal.** Anyone with the token or a client certificate can read, overwrite and
   add any file below the server's directory. `server.access` can make the server read-only or
   write-only, for everyone. There are no per-user rights, and no revocation other than changing the

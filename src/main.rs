@@ -1,5 +1,6 @@
 use clap::{Args, Parser, Subcommand};
 use shift::batch::{self, Item};
+use shift::credentials::Credentials;
 use shift::remote::{plan_downloads, plan_uploads, Download, RemotePath, Upload};
 use shift::transport::SocketBuffers;
 use shift::utils::{format_bytes, to_hex};
@@ -17,6 +18,10 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 ///
 /// Upload:    shift [OPTIONS] SOURCE... HOST[:PORT]:/PATH
 /// Download:  shift [OPTIONS] HOST[:PORT]:/PATH... DEST
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Parser)]
 #[command(name = "shift", version, verbatim_doc_comment, subcommand_negates_reqs = true)]
 struct Cli {
@@ -27,6 +32,14 @@ struct Cli {
     /// Transfer files even if the other side already has identical ones
     #[arg(long)]
     force: bool,
+
+    /// Send only the changed parts of files even on a fast network [default: only on slower ones]
+    #[arg(long, conflicts_with = "whole_file")]
+    delta: bool,
+
+    /// Send changed files in full
+    #[arg(short = 'W', long)]
+    whole_file: bool,
 
     /// Number of parallel streams [default: automatic]
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..=256))]
@@ -56,7 +69,7 @@ struct Cli {
 
 #[derive(Args)]
 struct TlsArgs {
-    /// Require mutual TLS, using the certificates in --tls-dir
+    /// Use mutual TLS instead of a token, with the certificates in --tls-dir
     #[arg(long, global = true)]
     tls: bool,
 
@@ -64,13 +77,13 @@ struct TlsArgs {
     #[arg(long, value_name = "DIR", global = true)]
     tls_dir: Option<PathBuf>,
 
-    /// Encrypt, and accept only the server certificate with this SHA-256 fingerprint
-    #[arg(long, value_name = "FINGERPRINT", global = true, conflicts_with_all = ["tls", "tls_dir", "insecure"])]
+    /// Accept only the server certificate with this SHA-256 fingerprint, in addition to the token
+    #[arg(long, value_name = "FINGERPRINT", global = true, conflicts_with_all = ["tls", "tls_dir", "plaintext"])]
     pin: Option<String>,
 
-    /// Encrypt, but do not verify the server's certificate
+    /// Do not encrypt. The server has to allow it
     #[arg(long, global = true, conflicts_with_all = ["tls", "tls_dir"])]
-    insecure: bool,
+    plaintext: bool,
 }
 
 impl TlsArgs {
@@ -90,12 +103,11 @@ impl TlsArgs {
         if let Some(pin) = &self.pin {
             return Ok(Some(ServerTrust::Pinned(shift::tls::parse_fingerprint(pin)?)));
         }
-        if self.insecure {
-            eprintln!("WARNING: --insecure: the server's certificate is NOT verified.");
-            eprintln!("WARNING: use --pin or --tls outside of testing.");
-            return Ok(Some(ServerTrust::Insecure));
+        if self.plaintext {
+            eprintln!("WARNING: --plaintext: anyone on the network path can read and alter this transfer.");
+            return Ok(None);
         }
-        Ok(None)
+        Ok(Some(ServerTrust::Token))
     }
 }
 
@@ -106,6 +118,16 @@ enum Command {
         /// Accept the public default token. For local development only
         #[arg(long)]
         allow_default_token: bool,
+    },
+    /// Save the token of a server, so that later commands need nothing but its name
+    Login {
+        #[arg(value_name = "HOST[:PORT]")]
+        server: String,
+    },
+    /// Forget the token of a server
+    Logout {
+        #[arg(value_name = "HOST[:PORT]")]
+        server: String,
     },
     /// List files on a server
     Ls {
@@ -135,6 +157,8 @@ fn main() -> ExitCode {
     let result = match &cli.command {
         Some(Command::TlsKeygen { dir, sans, overwrite }) => keygen(dir, sans, *overwrite),
         Some(Command::Server { allow_default_token }) => run_server(&cli, *allow_default_token),
+        Some(Command::Login { server }) => login(&cli, server),
+        Some(Command::Logout { server }) => logout(server),
         Some(Command::Ls { location }) => run_list(&cli, location),
         None => run_transfer(&cli),
     };
@@ -163,7 +187,7 @@ fn state_dir() -> PathBuf {
 fn run_server(cli: &Cli, allow_default_token: bool) -> Result<bool, Error> {
     let (config, created) = Config::load_or_create(&cli.config)?;
     if created {
-        eprintln!("Created {} with a random auth token; clients need the same token.", cli.config.display());
+        eprintln!("Created {} with a random auth_token.", cli.config.display());
     }
     let mut opts = ServerOptions::from_config(&config, state_dir())?;
     opts.allow_default_token = allow_default_token;
@@ -175,8 +199,14 @@ fn run_server(cli: &Cli, allow_default_token: bool) -> Result<bool, Error> {
         eprintln!("Listening on {}, serving {}", server.local_addr()?, root.display());
         match server.fingerprint() {
             Some(print) => {
-                eprintln!("Certificate fingerprint, for clients using --pin:\n  {}", to_hex(&print));
-                eprintln!("Clients without --pin connect in plaintext. Use --tls to require encryption.");
+                eprintln!(
+                    "On each client, once:  shift login HOST  (with the auth_token from {})",
+                    cli.config.display()
+                );
+                eprintln!("Certificate fingerprint, for --pin: {}", to_hex(&print));
+                if config.security.allow_plaintext {
+                    eprintln!("WARNING: allow_plaintext is on; clients may connect without encryption.");
+                }
             }
             None if mutual => eprintln!("TLS: mutual auth enabled"),
             None => {}
@@ -208,6 +238,47 @@ fn run_transfer(cli: &Cli) -> Result<bool, Error> {
     }
 }
 
+/// Interpret `HOST[:PORT]`.
+fn parse_server(s: &str) -> Result<RemotePath, Error> {
+    match RemotePath::parse(&format!("{s}:/")) {
+        Some(Ok(r)) if r.path.is_empty() => Ok(r),
+        Some(Err(e)) => Err(e.into()),
+        _ => Err(format!("{s:?} is not of the form HOST[:PORT]").into()),
+    }
+}
+
+fn login(cli: &Cli, server: &str) -> Result<bool, Error> {
+    use std::io::IsTerminal;
+    let server = parse_server(server)?;
+    let port = server.port.unwrap_or(shift::config::DEFAULT_PORT);
+    let token = if std::io::stdin().is_terminal() {
+        rpassword::prompt_password(format!("Token for {} (auth_token in the server's config.toml): ", server.host))?
+    } else {
+        std::io::read_to_string(std::io::stdin())?
+    };
+    let token = token.trim();
+    if token.is_empty() {
+        return Err("no token given".into());
+    }
+    let connect = ConnectOptions { token: Some(token.into()), trust: cli.tls.trust()?, ..Default::default() };
+    // Do not save what does not work.
+    let client = runtime()?.block_on(Client::connect(&server.host, port, &connect, TransferOptions::default()))?;
+    client.close();
+    Credentials::load(&state_dir())?.set(&server.host, port, token)?;
+    eprintln!("Logged in to {}. Try: shift ls {}:/", server.host, server.host);
+    Ok(true)
+}
+
+fn logout(server: &str) -> Result<bool, Error> {
+    let server = parse_server(server)?;
+    let port = server.port.unwrap_or(shift::config::DEFAULT_PORT);
+    if !Credentials::load(&state_dir())?.remove(&server.host, port)? {
+        return Err(format!("not logged in to {}:{port}", server.host).into());
+    }
+    eprintln!("Forgot the token of {}:{port}", server.host);
+    Ok(true)
+}
+
 fn run_list(cli: &Cli, location: &str) -> Result<bool, Error> {
     let config = Config::load(&cli.config)?;
     runtime()?.block_on(list(cli, &config, location))
@@ -222,22 +293,26 @@ async fn connect(cli: &Cli, config: &Config, remote: &RemotePath) -> Result<Clie
         eprintln!("Note: ignoring user {user:?}; shift authenticates by token or certificate.");
     }
     let c = &config.client;
-    let trust = cli.tls.trust()?;
-    if trust.is_none() {
-        eprintln!("Note: this connection is authenticated but not encrypted. Use --tls or --pin to encrypt.");
-    }
+    let port = remote.port.unwrap_or(shift::config::DEFAULT_PORT);
+    let token = match Config::env_token() {
+        Some(t) => t,
+        None => match Credentials::load(&state_dir())?.get(&remote.host, port) {
+            Some(t) => t.to_string(),
+            None => config.auth_token(),
+        },
+    };
     let connect = ConnectOptions {
-        token: Some(config.auth_token()),
-        trust,
+        token: Some(token),
+        trust: cli.tls.trust()?,
         socket_buffers: SocketBuffers { send: c.socket_send_buffer_size, recv: c.socket_recv_buffer_size },
     };
     let opts = TransferOptions {
         streams: cli.streams.map(usize::from).or(c.parallel_streams),
         chunk_size: c.buffer_size,
         compress: c.enable_compression,
+        delta: if cli.delta { Some(true) } else { cli.whole_file.then_some(false) },
         show_progress: !cli.json,
     };
-    let port = remote.port.unwrap_or(shift::config::DEFAULT_PORT);
     Ok(Client::connect(&remote.host, port, &connect, opts).await?)
 }
 
@@ -483,6 +558,9 @@ fn report(cli: &Cli, r: &TransferReport) {
             r.ranges_total,
             r.ranges_resumed,
         ),
+        TransferStatus::Completed if r.bytes_reused > 0 => {
+            eprintln!("{}: done ({}, {} sent)", file, format_bytes(r.file_size), format_bytes(r.bytes))
+        }
         TransferStatus::Completed => eprintln!("{}: done ({})", file, format_bytes(r.file_size)),
     }
 }

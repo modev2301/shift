@@ -93,12 +93,18 @@ pub fn tls_binding<Data>(conn: &rustls::ConnectionCommon<Data>) -> Result<[u8; 3
 
 // ---- client ----
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ConnectOptions {
     pub token: Option<String>,
-    /// `None`: plaintext TCP.
+    /// `None`: plaintext TCP, which servers refuse unless told otherwise.
     pub trust: Option<ServerTrust>,
     pub socket_buffers: SocketBuffers,
+}
+
+impl Default for ConnectOptions {
+    fn default() -> Self {
+        Self { token: None, trust: Some(ServerTrust::Token), socket_buffers: SocketBuffers::default() }
+    }
 }
 
 /// Opens authenticated streams to one server.
@@ -145,7 +151,14 @@ impl Connector {
         let channel = Channel { binding, mutual_tls: self.mutual_tls };
         let rtt =
             tokio::time::timeout(HANDSHAKE_TIMEOUT, client_handshake(&mut *stream, role, self.key.as_ref(), &channel))
-                .await??;
+                .await?
+                .map_err(|e| match e {
+                    // All a server says to a plaintext client it does not want is goodbye.
+                    TransferError::NetworkError(e) if self.tls.is_none() => {
+                        TransferError::NetworkError(format!("{e}; the server may not allow plaintext connections"))
+                    }
+                    e => e,
+                })?;
         Ok((stream, rtt))
     }
 

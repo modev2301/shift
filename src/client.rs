@@ -16,6 +16,9 @@ pub struct TransferOptions {
     pub streams: Option<usize>,
     pub chunk_size: Option<usize>,
     pub compress: bool,
+    /// Compare with an older version at the destination and send only the differences. `None`
+    /// does so unless the network is fast enough for sending everything to be quicker.
+    pub delta: Option<bool>,
     pub show_progress: bool,
 }
 

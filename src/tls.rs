@@ -179,8 +179,9 @@ pub enum ServerTrust {
     MutualTls(std::path::PathBuf),
     /// Accept exactly this certificate.
     Pinned(Fingerprint),
-    /// Accept anything. Exposes the transfer to interception.
-    Insecure,
+    /// Accept any certificate, and rely on the token: both sides prove that they know it, and the
+    /// proof is bound to this TLS session, so an interceptor cannot pass it on.
+    Token,
 }
 
 pub fn client_config(trust: &ServerTrust) -> Result<Arc<ClientConfig>, TransferError> {
@@ -200,15 +201,13 @@ pub fn client_config(trust: &ServerTrust) -> Result<Arc<ClientConfig>, TransferE
         ServerTrust::Pinned(print) => {
             builder.dangerous().with_custom_certificate_verifier(pinned(Some(*print))).with_no_client_auth()
         }
-        ServerTrust::Insecure => {
-            builder.dangerous().with_custom_certificate_verifier(pinned(None)).with_no_client_auth()
-        }
+        ServerTrust::Token => builder.dangerous().with_custom_certificate_verifier(pinned(None)).with_no_client_auth(),
     };
     config.alpn_protocols = vec![ALPN.to_vec()];
     Ok(Arc::new(config))
 }
 
-/// Checks the certificate against a pin, or not at all (`--insecure`). Either way the peer must
+/// Checks the certificate against a pin, or not at all ([`ServerTrust::Token`]). Either way the peer must
 /// prove possession of the certificate's key.
 #[derive(Debug)]
 struct CertVerifier {

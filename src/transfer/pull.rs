@@ -1,16 +1,17 @@
 //! Client side of a download.
 
 use super::coordinator::{Direction, Job};
+use super::delta::{self, NewIs};
 use super::framing::{frame, proto, read_reply, write_frame, Decoder, Encoder, MAX_FILE_SIZE};
 use super::push::{finish_report, open_checkpoint};
 use crate::base::{plan_ranges, FileRange, TransferReport, TransferStatus};
 use crate::client::{Client, PullOptions};
 use crate::error::TransferError;
-use crate::file_io::{apply_metadata, blocking, open_part};
+use crate::file_io::{apply_metadata, blocking, open_part, write_all_at};
 use crate::integrity::{hash_file, hash_range, Hash};
 use crate::paths::{part_path, MAX_PATH_LEN};
 use crate::progress::Progress;
-use crate::resume::SourceId;
+use crate::resume::{Checkpoint, SourceId};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -96,7 +97,23 @@ impl Client {
             })
             .await?
         };
-        let todo: Vec<FileRange> = plan.iter().copied().filter(|r| !verified.contains(&r.start)).collect();
+        let mut todo: Vec<FileRange> = plan.iter().copied().filter(|r| !verified.contains(&r.start)).collect();
+        let mut reused = 0;
+        let old =
+            std::fs::File::open(local).ok().and_then(|f| Some((f.metadata().ok().filter(|m| m.is_file())?.len(), f)));
+        if let Some((old_size, old)) = old.filter(|(old_size, _)| {
+            verified.is_empty() && delta::is_worth_trying(self.opts.delta, self.rtt, size, *old_size)
+        }) {
+            let old = Arc::new(old);
+            if let Some(d) = delta::compare(&mut control, old.clone(), old_size, size, NewIs::Remote).await? {
+                let file = file.clone();
+                blocking(move || delta::copy_ranges(&old, &d.copies, |data, at| Ok(write_all_at(&file, data, at)?)))
+                    .await?;
+                todo = d.gaps;
+                reused = size - todo.iter().map(FileRange::size).sum::<u64>();
+                checkpoint.take().map(Checkpoint::delete).transpose()?;
+            }
+        }
         let resumed = size - todo.iter().map(FileRange::size).sum::<u64>();
 
         let mut report = TransferReport {
@@ -104,7 +121,8 @@ impl Client {
             file_size: size,
             rtt_ms: self.rtt.as_secs_f64() * 1000.0,
             transport: self.transport_name(),
-            ranges_total: plan.len(),
+            ranges_total: if reused > 0 { todo.len() } else { plan.len() },
+            bytes_reused: reused,
             ranges_resumed: verified.len(),
             ..Default::default()
         };

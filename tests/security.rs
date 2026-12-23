@@ -45,7 +45,7 @@ async fn wrong_or_missing_token_is_rejected_for_every_stream_kind() {
     let s = TestServer::start(|_| {});
     let id = start_push(&mut control(&s).await, "victim", 4).await;
     for token in [None, Some(""), Some("wrong"), Some(DEFAULT_AUTH_TOKEN)] {
-        for trust in [None, Some(ServerTrust::Insecure)] {
+        for trust in [None, Some(ServerTrust::Token)] {
             let opts = ConnectOptions { token: token.map(String::from), trust: trust.clone(), ..Default::default() };
             let c = Connector::new("127.0.0.1", s.port, &opts).await.unwrap();
             for role in [Role::Control, Role::Data(id)] {
@@ -267,7 +267,7 @@ async fn server_certificate_is_verified() {
         let r = client(s.port, Some(bad.clone()), TransferOptions::default()).await.map(|_| ());
         assert!(matches!(r, Err(TransferError::Tls(_))), "{bad:?}: {r:?}");
     }
-    client(s.port, Some(ServerTrust::Insecure), TransferOptions::default()).await.unwrap();
+    client(s.port, Some(ServerTrust::Token), TransferOptions::default()).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -279,7 +279,7 @@ async fn mutual_tls_server_accepts_only_its_own_clients() {
     shift::tls::keygen(wrong_name.path(), &["elsewhere.example".into()], false).unwrap();
     // The token is configured too, to show that it is no way around the certificate.
     let s = TestServer::start(|o| o.tls_dir = Some(good.path().into()));
-    let attempts = [None, Some(ServerTrust::Insecure), Some(ServerTrust::MutualTls(other.path().into()))];
+    let attempts = [None, Some(ServerTrust::Token), Some(ServerTrust::MutualTls(other.path().into()))];
     for trust in &attempts {
         let r = client(s.port, trust.clone(), TransferOptions::default()).await;
         assert!(r.is_err(), "{trust:?} must be refused");
@@ -373,4 +373,43 @@ async fn inline_files_obey_the_same_rules() {
     write_frame(&mut c, frame::PUT, &put_msg("ok.txt", b"x", &hash(b"x"))).await.unwrap();
     assert_eq!(read_reply(&mut c).await.unwrap().0, frame::PUT_OK);
     assert_eq!(std::fs::read(s.root().join("ok.txt")).unwrap(), b"x");
+}
+
+/// An attacker in the middle that terminates TLS and passes everything on, down to the handshake.
+#[tokio::test(flavor = "multi_thread")]
+async fn interception_is_detected_without_any_certificate_check() {
+    let s = TestServer::start(|_| {});
+    let state = tempfile::tempdir().unwrap();
+    let (tls, _) = shift::tls::self_signed_server_config(state.path()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let target = s.port;
+    let relayed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = relayed.clone();
+    tokio::spawn(async move {
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let Ok(mut victim) = tokio_rustls::TlsAcceptor::from(tls.clone()).accept(tcp).await else { continue };
+            let config = shift::tls::client_config(&ServerTrust::Token).unwrap();
+            let tcp = TcpStream::connect(("127.0.0.1", target)).await.unwrap();
+            let name = "x".try_into().unwrap();
+            let mut server = tokio_rustls::TlsConnector::from(config).connect(name, tcp).await.unwrap();
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let _ = tokio::io::copy_bidirectional(&mut victim, &mut server).await;
+        }
+    });
+    let trust = Some(ServerTrust::Token);
+    client(s.port, trust.clone(), TransferOptions::default()).await.expect("works without the attacker");
+    let r = client(port, trust, TransferOptions::default()).await.map(|_| ());
+    assert!(matches!(r, Err(TransferError::AuthFailed(_))), "{r:?}");
+    assert_eq!(relayed.load(std::sync::atomic::Ordering::Relaxed), 1, "the attack was carried out");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plaintext_is_refused_by_default() {
+    let s = TestServer::start(|o| o.allow_plaintext = false);
+    assert!(client(s.port, None, TransferOptions::default()).await.is_err());
+    let connect = ConnectOptions { token: Some(TOKEN.into()), ..Default::default() };
+    let c = Client::connect("127.0.0.1", s.port, &connect, TransferOptions::default()).await.unwrap();
+    assert_eq!(c.transport_name(), "tcp+tls", "encrypted unless asked otherwise");
 }

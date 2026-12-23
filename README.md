@@ -12,7 +12,8 @@
 </p>
 
 ```console
-$ shift --pin 1a1884ba… -r photos backup.tar nas.local:/
+$ shift login nas.local
+$ shift -r photos backup.tar nas.local:/
 $ shift ls nas.local:/
   300.00 MiB  backup.tar
            -  photos/
@@ -35,18 +36,22 @@ $ shift -r nas.local:/photos ./restored
   again. Data that already arrived is verified, not sent again.
 - **Never leaves a half-written file.** Each file is checked with BLAKE3 on the receiving disk and
   only then given its name.
-- **Sends only what changed.** Files that are already identical on the other side are skipped.
-- **Secure without ceremony.** Pin the server's fingerprint and you have encryption with no
-  certificates to manage. Or use mutual TLS.
-- **One port, one binary.** No SSH accounts, no port ranges, no runtime dependencies.
+- **Sends only what changed.** Identical files are skipped, and of an edited file only the changed
+  parts are sent, even if data was inserted or moved.
+- **Always encrypted, nothing to set up.** TLS 1.3 with a post-quantum key exchange is the default.
+  There are no certificates to manage: the token itself exposes an interceptor.
+- **One port, one binary.** No SSH accounts, no port ranges, no runtime
+  dependencies.
 
 ## Install
+
+With Rust 1.88 or newer and a C compiler, on Linux, macOS or Windows:
 
 ```bash
 cargo install --locked --git https://github.com/modev2301/shift
 ```
 
-You need Rust 1.88 or newer and a C compiler. The one binary is both client and server.
+The one binary is both client and server.
 
 > [!NOTE]
 > `shift` is also a builtin of bash, zsh and other shells, which would win. Add this line to your
@@ -58,28 +63,26 @@ You need Rust 1.88 or newer and a C compiler. The one binary is both client and 
 
 ## Get started
 
-**1. Start a server.** The first start writes a `config.toml` with a random token and prints the
-server's fingerprint. Allow TCP port 8080 through the firewall.
+**1. Start a server.** The first start writes a `config.toml` with a random token. Allow TCP port
+8080 through the firewall.
 
 ```console
 $ shift server
-Created config.toml with a random auth token; clients need the same token.
+Created config.toml with a random auth_token.
 Listening on [::]:8080, serving ./downloads
-Certificate fingerprint, for clients using --pin:
-  1a1884ba795b9c83533c154cb0eb7be6e5c4b3bfca12886b3fd3f087cc69b55d
 ```
 
-**2. Copy something.** Give the client the token from the server's `config.toml`, and the
-fingerprint:
+**2. Log in**, once on each client. Paste the `auth_token` from the server's `config.toml`:
 
-```bash
-export SHIFT_AUTH_TOKEN=...
-shift --pin 1a1884ba795b9c83533c154cb0eb7be6e5c4b3bfca12886b3fd3f087cc69b55d backup.tar server.example.com:/
+```console
+$ shift login server.example.com
 ```
 
-> [!IMPORTANT]
-> Without `--pin` or `--tls`, a connection is authenticated but **not encrypted**. That is fine on a
-> network you trust, and the fastest option there.
+**3. Copy something.**
+
+```console
+$ shift backup.tar server.example.com:/
+```
 
 ## Everyday use
 
@@ -92,8 +95,9 @@ shift --pin 1a1884ba795b9c83533c154cb0eb7be6e5c4b3bfca12886b3fd3f087cc69b55d bac
 | Download a file | `shift host:/isos/a.iso ./` |
 | Download a directory | `shift -r host:/backup/project ./` |
 | See what is there | `shift ls host:/backup`, or `ls -r` for everything |
-| Resume, or sync changes | run the same command again |
+| Resume, or send what changed | run the same command again |
 | Use another port, or IPv6 | `shift a.iso host:9000:/` or `shift a.iso '[2001:db8::1]:/'` |
+| Use a token without `login` | set `SHIFT_AUTH_TOKEN` |
 
 Paths are relative to the directory the server serves; nothing outside it can be reached.
 Modification times and permissions are kept, except that received files are never writable by group
@@ -112,12 +116,13 @@ The exit status is 0 only if every file made it. For scripts, `--json` prints on
 |---|---|
 | `-r`, `--recursive` | Copy directories |
 | `--force` | Transfer files even if the other side already has identical ones |
+| `--delta`, `-W`, `--whole-file` | Always, or never, send only the changed parts of files. By default shift does if the round trip takes 2 ms or more; on faster networks, sending everything is quicker |
 | `--streams N` | Fix the number of parallel streams (default: adapts to the link) |
 | `--stats` | Statistics for each file |
 | `--json` | One JSON object per file on stdout |
-| `--pin FINGERPRINT` | Encrypt, and accept only the server with this fingerprint |
+| `--pin FINGERPRINT` | Accept only the server with this certificate fingerprint |
 | `--tls`, `--tls-dir DIR` | Mutual TLS with the certificates in `DIR` (default `$TLS_CERT_DIR` or `./tls-certs`) |
-| `--insecure` | Encrypt without verifying the server. For testing |
+| `--plaintext` | Do not encrypt. The server has to allow it |
 | `-c`, `--config FILE` | Configuration file (default `./config.toml`) |
 
 </details>
@@ -126,13 +131,14 @@ The exit status is 0 only if every file made it. For scripts, `--json` prints on
 
 | Mode | Server is verified by | Client is verified by | Encrypted |
 |---|---|---|---|
-| default | token | token | no |
+| default | token | token | yes |
 | `--pin` | fingerprint and token | token | yes |
 | `--tls` | certificate | certificate | yes |
+| `--plaintext` | token | token | no; servers refuse it unless configured otherwise |
 
-The token never crosses the network: both sides prove that they know it. TLS 1.3 uses a hybrid
-post-quantum key exchange. If encryption was asked for and is not possible, the transfer fails; it
-never falls back to plaintext.
+The token never crosses the network: both sides prove that they know it, for this one encrypted
+connection. Someone in between who decrypts and forwards the traffic fails that check, and the
+transfer stops before any file name is sent. Shift never falls back to plaintext.
 
 For mutual TLS, create the certificates once. The server then turns away everyone without one:
 
@@ -160,6 +166,7 @@ max_file_size = 1073741824        # bytes
 
 [security]
 auth_token = "..."                # SHIFT_AUTH_TOKEN takes precedence
+allow_plaintext = false           # true: also serve clients that use --plaintext
 ```
 
 [config.toml](config.toml) lists them all.
@@ -191,8 +198,7 @@ Files up to 512 KiB skip all this and travel inside the request.
 
 ### When to use something else
 
-- **rsync**, if large files change a little at a time: shift sends a changed file again in full.
-  Also for deletions, symlinks, ownership, or if all you have is SSH.
+- **rsync**, for deletions, symlinks, ownership and other metadata, or if all you have is SSH.
 - **rclone**, for cloud storage.
 
 ## As a library
