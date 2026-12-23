@@ -1,8 +1,7 @@
 //! Error types for the Shift transfer system.
 //!
 //! This module defines the error types used throughout the transfer system.
-//! Errors are designed to provide context about what went wrong and where,
-//! following Vector's error handling patterns.
+//! Errors are designed to provide context about what went wrong and where.
 
 use std::io;
 use std::path::PathBuf;
@@ -35,10 +34,6 @@ pub enum TransferError {
     #[error("Timeout error: {0}")]
     Timeout(#[from] tokio::time::error::Elapsed),
 
-    /// A chunk failed validation (checksum mismatch, size mismatch, etc.).
-    #[error("Chunk validation failed for chunk ID {chunk_id}")]
-    ChunkValidationFailed { chunk_id: u64 },
-
     /// A protocol-level error occurred (invalid message, version mismatch, etc.).
     #[error("Transfer protocol error: {0}")]
     ProtocolError(String),
@@ -51,17 +46,9 @@ pub enum TransferError {
     #[error("File not found: {0}")]
     FileNotFound(PathBuf),
 
-    /// The transfer was cancelled by the user or system.
-    #[error("Transfer cancelled")]
-    Cancelled,
-
     /// The remote peer reported an error.
     #[error("Received error from remote: {0}")]
     RemoteError(String),
-
-    /// No response was received from the remote peer within the timeout period.
-    #[error("No response from remote")]
-    NoResponse,
 
     /// A network-level error occurred (connection refused, reset, etc.).
     #[error("Network error: {0}")]
@@ -71,13 +58,28 @@ pub enum TransferError {
     #[error("Compression error: {0}")]
     CompressionError(String),
 
-    /// A memory allocation failed (out of memory, allocation limit exceeded, etc.).
-    #[error("Memory allocation error: {0}")]
-    MemoryError(String),
+    /// A peer-supplied path was rejected.
+    #[error("Path denied: {0}")]
+    PathDenied(String),
+
+    /// Authentication failed, in either direction.
+    #[error("Authentication failed: {0}")]
+    AuthFailed(String),
+
+    /// TLS material could not be loaded or is invalid.
+    #[error("TLS error: {0}")]
+    Tls(String),
 
     /// End-to-end integrity check failed (e.g. BLAKE3 hash mismatch after transfer).
     #[error("Integrity check failed: {0}")]
     IntegrityCheckFailed(String),
+}
+
+impl TransferError {
+    /// Whether opening a new stream and trying again could help.
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::NetworkError(_) | Self::Timeout(_))
+    }
 }
 
 #[cfg(test)]
@@ -138,14 +140,9 @@ mod tests {
     fn test_timeout_error_conversion() {
         // Produce a real `Elapsed` by timing out an always-pending future, then
         // verify it converts into the `Timeout` variant via `From`.
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         let elapsed = rt.block_on(async {
-            tokio::time::timeout(std::time::Duration::from_millis(1), std::future::pending::<()>())
-                .await
-                .unwrap_err()
+            tokio::time::timeout(std::time::Duration::from_millis(1), std::future::pending::<()>()).await.unwrap_err()
         });
         let transfer_error: TransferError = elapsed.into();
 
@@ -153,14 +150,6 @@ mod tests {
             TransferError::Timeout(_) => {}
             _ => panic!("Expected Timeout error variant"),
         }
-    }
-
-    #[test]
-    fn test_chunk_validation_error() {
-        let error = TransferError::ChunkValidationFailed { chunk_id: 123 };
-        let error_string = error.to_string();
-        assert!(error_string.contains("123"));
-        assert!(error_string.contains("Chunk validation failed"));
     }
 
     #[test]
@@ -186,24 +175,10 @@ mod tests {
     }
 
     #[test]
-    fn test_cancelled_error() {
-        let error = TransferError::Cancelled;
-        let error_string = error.to_string();
-        assert_eq!(error_string, "Transfer cancelled");
-    }
-
-    #[test]
     fn test_remote_error() {
         let error = TransferError::RemoteError("Connection lost".to_string());
         let error_string = error.to_string();
         assert!(error_string.contains("Connection lost"));
-    }
-
-    #[test]
-    fn test_no_response_error() {
-        let error = TransferError::NoResponse;
-        let error_string = error.to_string();
-        assert_eq!(error_string, "No response from remote");
     }
 
     #[test]
@@ -218,13 +193,6 @@ mod tests {
         let error = TransferError::CompressionError("Invalid compression format".to_string());
         let error_string = error.to_string();
         assert!(error_string.contains("Invalid compression format"));
-    }
-
-    #[test]
-    fn test_memory_error() {
-        let error = TransferError::MemoryError("Out of memory".to_string());
-        let error_string = error.to_string();
-        assert!(error_string.contains("Out of memory"));
     }
 
     #[test]

@@ -1,684 +1,318 @@
-//! Transport abstraction: TCP implements today, QUIC implements same traits later.
-//! Nothing above this layer changes when swapping transport.
+//! Sockets and connections: plain TCP, TLS over TCP, and QUIC, all on one port number.
+//!
+//! Every transport yields the same thing: a [`BoxStream`] plus the [`Channel`] properties that the
+//! authentication handshake is bound to.
 
-use crate::base::TransferConfig;
+use crate::auth::AuthKey;
 use crate::error::TransferError;
-use async_trait::async_trait;
-use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU16, Ordering};
+use crate::tls::{self, ServerTrust, EXPORTER_LABEL};
+use crate::transfer::framing::{client_handshake, BoxStream, Channel, Role};
+use quinn::{Endpoint, EndpointConfig, TransportConfig, VarInt};
+use rustls::pki_types::ServerName;
+use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use std::time::Duration;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Mutex;
 
-/// Platform for capability reporting (0=unknown, 1=linux, 2=windows).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[derive(Default)]
-pub enum Platform {
-    #[default]
-    Unknown = 0,
-    Linux = 1,
-    Windows = 2,
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Shorter: where UDP is blocked, this delays the fallback to TCP.
+const QUIC_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn net(what: impl std::fmt::Display) -> impl FnOnce(std::io::Error) -> TransferError {
+    move |e| TransferError::NetworkError(format!("{what}: {e}"))
 }
 
-
-/// A bidirectional stream with shutdown. Implementors must also implement AsyncRead + AsyncWrite + Unpin.
-#[async_trait]
-pub trait Stream: Send + Sync + AsyncRead + AsyncWrite + Unpin {
-    async fn shutdown(&self) -> Result<(), TransferError>;
+/// Explicit socket buffer sizes; `None` keeps kernel autotuning.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SocketBuffers {
+    pub send: Option<usize>,
+    pub recv: Option<usize>,
 }
 
-/// A connection that can open (client) or accept (server) streams.
-#[async_trait]
-pub trait Connection: Send + Sync {
-    /// Client: open a new stream on this connection.
-    async fn open_stream(&self) -> Result<Box<dyn Stream>, TransferError>;
-    /// Server: accept a stream on this connection.
-    async fn accept_stream(&self) -> Result<Box<dyn Stream>, TransferError>;
-    fn platform(&self) -> Platform;
-}
-
-/// A listener that accepts connections.
-#[async_trait]
-pub trait Listener: Send + Sync {
-    async fn accept(&self) -> Result<Box<dyn Connection>, TransferError>;
-}
-
-/// Metadata channel halves for the transfer protocol (capability handshake, metadata, 0x06/0x07, hash).
-pub struct TransferMetaChannels {
-    pub reader: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
-    pub writer: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
-}
-
-/// Optional loss stats for FEC auto-trigger. (lost_packets, sent_packets). Loss rate = lost / (lost + sent) when sent > 0.
-pub type LossStats = (u64, u64);
-
-/// Opens data streams on demand (TCP: connect to next port, QUIC: open_bi). Coordinator holds this for transfer duration.
-#[async_trait]
-pub trait StreamOpener: Send + Sync {
-    /// Open one new stream. TCP: connect to next data port; QUIC: open_bi on the connection.
-    async fn open_stream(&self) -> Result<Box<dyn Stream>, TransferError>;
-    fn max_streams(&self) -> usize;
-    /// When available (e.g. QUIC), returns (lost_packets, sent_packets) for loss-based FEC auto-trigger. Default: None.
-    fn loss_stats(&self) -> Option<LossStats> {
-        None
-    }
-}
-
-/// Transport: connect (client) or listen (server). TCP and QUIC implement this.
-#[async_trait]
-pub trait Transport: Send + Sync {
-    /// Display name for UI (e.g. "tcp", "quic").
-    fn name(&self) -> &'static str {
-        "tcp"
-    }
-
-    async fn connect(&self, addr: SocketAddr) -> Result<Box<dyn Connection>, TransferError>;
-    async fn listen(&self, addr: SocketAddr) -> Result<Box<dyn Listener>, TransferError>;
-
-    /// Establish metadata channel and a stream opener. Caller uses opener.open_stream() for data (initial + scale-up).
-    /// num_streams: hint for initial count; max_streams: ceiling for opener. Opener is Arc so workers can share it.
-    async fn connect_for_transfer(
-        &self,
-        addr: SocketAddr,
-        num_streams: usize,
-        max_streams: usize,
-    ) -> Result<(TransferMetaChannels, Arc<dyn StreamOpener>), TransferError>;
-
-    /// Deprecated: use StreamOpener from connect_for_transfer instead. Kept for compatibility.
-    async fn open_data_connections(
-        &self,
-        _addr: SocketAddr,
-        _num: usize,
-    ) -> Result<Vec<Box<dyn Stream>>, TransferError> {
-        Err(TransferError::ProtocolError(
-            "open_data_connections not supported; use StreamOpener from connect_for_transfer".to_string(),
-        ))
-    }
-}
-
-// -----------------------------------------------------------------------------
-// TCP implementation
-// -----------------------------------------------------------------------------
-
-use socket2::{Domain, Socket, Type};
-use tokio::net::{TcpListener as TokioTcpListener, TcpStream as TokioTcpStream};
-
-/// Inner stream type: plain TCP or TLS-wrapped (when tls feature and tls_cert_dir set).
-// One instance per connection; the TLS variant is larger but boxing it would add a
-// heap indirection on every poll of the hot I/O path for no practical benefit.
-#[derive(Debug)]
-#[allow(clippy::large_enum_variant)]
-enum TcpOrTlsStream {
-    Plain(TokioTcpStream),
-    #[cfg(feature = "tls")]
-    Tls(tokio_rustls::client::TlsStream<TokioTcpStream>),
-}
-
-#[cfg(feature = "tls")]
-impl tokio::io::AsyncRead for TcpOrTlsStream {
-    fn poll_read(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            TcpOrTlsStream::Plain(s) => std::pin::Pin::new(s).poll_read(cx, buf),
-            TcpOrTlsStream::Tls(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+impl SocketBuffers {
+    fn apply(&self, s: &SockRef<'_>) -> std::io::Result<()> {
+        if let Some(n) = self.send {
+            s.set_send_buffer_size(n)?;
         }
-    }
-}
-
-#[cfg(feature = "tls")]
-impl tokio::io::AsyncWrite for TcpOrTlsStream {
-    fn poll_write(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        match self.get_mut() {
-            TcpOrTlsStream::Plain(s) => std::pin::Pin::new(s).poll_write(cx, buf),
-            TcpOrTlsStream::Tls(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+        if let Some(n) = self.recv {
+            s.set_recv_buffer_size(n)?;
         }
+        Ok(())
     }
-    fn poll_flush(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            TcpOrTlsStream::Plain(s) => std::pin::Pin::new(s).poll_flush(cx),
-            TcpOrTlsStream::Tls(s) => std::pin::Pin::new(s).poll_flush(cx),
+}
+
+/// Per-connection tuning. Failures are harmless, so they are ignored.
+pub fn tune_tcp(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let s = SockRef::from(stream);
+    let keepalive = TcpKeepalive::new().with_time(Duration::from_secs(30)).with_interval(Duration::from_secs(10));
+    let _ = s.set_tcp_keepalive(&keepalive);
+    // BBR copes better with lossy long-distance links. Pointless on loopback.
+    #[cfg(target_os = "linux")]
+    if stream.peer_addr().is_ok_and(|a| !a.ip().to_canonical().is_loopback()) {
+        let _ = s.set_tcp_congestion(b"bbr");
+    }
+}
+
+/// Bind a socket, dual-stack for `::`. Falls back to IPv4 where IPv6 is unavailable.
+fn bind_socket(addr: SocketAddr, ty: Type, proto: Protocol, bufs: &SocketBuffers) -> std::io::Result<Socket> {
+    let bind = |addr: SocketAddr| {
+        let s = Socket::new(Domain::for_address(addr), ty, Some(proto))?;
+        if addr.ip() == IpAddr::V6(Ipv6Addr::UNSPECIFIED) {
+            s.set_only_v6(false)?;
         }
-    }
-    fn poll_shutdown(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            TcpOrTlsStream::Plain(s) => std::pin::Pin::new(s).poll_shutdown(cx),
-            TcpOrTlsStream::Tls(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+        // On Windows SO_REUSEADDR would let another process hijack the port.
+        #[cfg(unix)]
+        if ty == Type::STREAM {
+            s.set_reuse_address(true)?;
         }
-    }
-}
-
-#[cfg(not(feature = "tls"))]
-impl tokio::io::AsyncRead for TcpOrTlsStream {
-    fn poll_read(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            TcpOrTlsStream::Plain(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+        bufs.apply(&SockRef::from(&s))?;
+        s.bind(&addr.into())?;
+        s.set_nonblocking(true)?;
+        Ok(s)
+    };
+    bind(addr).or_else(|e: std::io::Error| {
+        if addr.ip() != IpAddr::V6(Ipv6Addr::UNSPECIFIED) || e.kind() == std::io::ErrorKind::AddrInUse {
+            return Err(e);
         }
-    }
+        bind((Ipv4Addr::UNSPECIFIED, addr.port()).into())
+    })
 }
 
-#[cfg(not(feature = "tls"))]
-impl tokio::io::AsyncWrite for TcpOrTlsStream {
-    fn poll_write(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        match self.get_mut() {
-            TcpOrTlsStream::Plain(s) => std::pin::Pin::new(s).poll_write(cx, buf),
-        }
-    }
-    fn poll_flush(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            TcpOrTlsStream::Plain(s) => std::pin::Pin::new(s).poll_flush(cx),
-        }
-    }
-    fn poll_shutdown(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            TcpOrTlsStream::Plain(s) => std::pin::Pin::new(s).poll_shutdown(cx),
-        }
-    }
-}
-
-/// Wraps tokio TcpStream (or TLS stream) to implement the transport Stream trait.
-pub struct TcpStreamImpl {
-    inner: tokio::sync::Mutex<TcpOrTlsStream>,
-}
-
-impl TcpStreamImpl {
-    pub fn new(inner: TokioTcpStream) -> Self {
-        Self {
-            inner: tokio::sync::Mutex::new(TcpOrTlsStream::Plain(inner)),
-        }
-    }
-
-    #[cfg(feature = "tls")]
-    pub fn new_tls(inner: tokio_rustls::client::TlsStream<TokioTcpStream>) -> Self {
-        Self {
-            inner: tokio::sync::Mutex::new(TcpOrTlsStream::Tls(inner)),
-        }
-    }
-}
-
-impl AsyncRead for TcpStreamImpl {
-    fn poll_read(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        let mut guard = match self.inner.try_lock() {
-            Ok(g) => g,
-            Err(_) => return std::task::Poll::Pending,
-        };
-        std::pin::Pin::new(&mut *guard).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for TcpStreamImpl {
-    fn poll_write(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        let mut guard = match self.inner.try_lock() {
-            Ok(g) => g,
-            Err(_) => return std::task::Poll::Pending,
-        };
-        std::pin::Pin::new(&mut *guard).poll_write(cx, buf)
-    }
-    fn poll_flush(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        let mut guard = match self.inner.try_lock() {
-            Ok(g) => g,
-            Err(_) => return std::task::Poll::Pending,
-        };
-        std::pin::Pin::new(&mut *guard).poll_flush(cx)
-    }
-    fn poll_shutdown(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        let mut guard = match self.inner.try_lock() {
-            Ok(g) => g,
-            Err(_) => return std::task::Poll::Pending,
-        };
-        std::pin::Pin::new(&mut *guard).poll_shutdown(cx)
-    }
-}
-
-#[async_trait]
-impl Stream for TcpStreamImpl {
-    async fn shutdown(&self) -> Result<(), TransferError> {
-        let mut guard = self.inner.lock().await;
-        match &mut *guard {
-            TcpOrTlsStream::Plain(s) => s
-                .shutdown()
-                .await
-                .map_err(|e| TransferError::NetworkError(format!("Stream shutdown: {}", e))),
-            #[cfg(feature = "tls")]
-            TcpOrTlsStream::Tls(s) => s
-                .shutdown()
-                .await
-                .map_err(|e| TransferError::NetworkError(format!("TLS stream shutdown: {}", e))),
-        }
-    }
-}
-
-/// TCP connection: one stream per connection. Stream is taken on first open_stream or accept_stream.
-pub struct TcpConnection {
-    stream: std::sync::Mutex<Option<TcpStreamImpl>>,
-    platform: Platform,
-}
-
-#[async_trait]
-impl Connection for TcpConnection {
-    async fn open_stream(&self) -> Result<Box<dyn Stream>, TransferError> {
-        let mut guard = self.stream.lock().map_err(|e| {
-            TransferError::ProtocolError(format!("Connection lock: {}", e))
-        })?;
-        let s = guard.take().ok_or_else(|| {
-            TransferError::ProtocolError("TCP connection: stream already taken".to_string())
-        })?;
-        Ok(Box::new(s))
-    }
-    async fn accept_stream(&self) -> Result<Box<dyn Stream>, TransferError> {
-        let mut guard = self.stream.lock().map_err(|e| {
-            TransferError::ProtocolError(format!("Connection lock: {}", e))
-        })?;
-        let s = guard.take().ok_or_else(|| {
-            TransferError::ProtocolError("TCP connection: stream already taken".to_string())
-        })?;
-        Ok(Box::new(s))
-    }
-    fn platform(&self) -> Platform {
-        self.platform
-    }
-}
-
-/// TCP listener wrapper.
-pub struct TcpListenerImpl {
-    listener: TokioTcpListener,
-    platform: Platform,
-}
-
-#[async_trait]
-impl Listener for TcpListenerImpl {
-    async fn accept(&self) -> Result<Box<dyn Connection>, TransferError> {
-        let (stream, _) = self
-            .listener
-            .accept()
-            .await
-            .map_err(|e| TransferError::NetworkError(format!("Accept: {}", e)))?;
-        Ok(Box::new(TcpConnection {
-            stream: std::sync::Mutex::new(Some(TcpStreamImpl::new(stream))),
-            platform: self.platform,
-        }))
-    }
-}
-
-/// TCP transport. Implements Transport for use with create_transport() when QUIC is added.
-pub struct TcpTransport {
-    config: TransferConfig,
-    #[cfg(feature = "tls")]
-    client_config: Option<std::sync::Arc<rustls::ClientConfig>>,
-}
-
-impl TcpTransport {
-    pub fn new(config: TransferConfig) -> Self {
-        #[cfg(feature = "tls")]
-        let client_config = config.tls_cert_dir.as_ref().and_then(|dir| {
-            crate::tls::client_config_from_dir(dir).ok()
-        });
-        Self {
-            config,
-            #[cfg(feature = "tls")]
-            client_config,
-        }
-    }
-
-    #[cfg(feature = "tls")]
-    fn server_name(addr: std::net::SocketAddr) -> Result<rustls::pki_types::ServerName<'static>, TransferError> {
-        if addr.ip().is_loopback() {
-            rustls::pki_types::ServerName::try_from("localhost".to_string())
-                .map_err(|e| TransferError::ProtocolError(format!("ServerName: {}", e)))
-        } else {
-            Ok(rustls::pki_types::ServerName::from(addr.ip()))
-        }
-    }
-
-    fn platform() -> Platform {
-        if cfg!(target_os = "linux") {
-            Platform::Linux
-        } else if cfg!(target_os = "windows") {
-            Platform::Windows
-        } else {
-            Platform::Unknown
-        }
-    }
-}
-
-fn configure_tcp_socket(
-    socket: &Socket,
-    send_buf: Option<usize>,
-    recv_buf: Option<usize>,
-) -> Result<(), TransferError> {
-    if let Some(s) = send_buf {
-        socket
-            .set_send_buffer_size(s)
-            .map_err(|e| TransferError::NetworkError(format!("SO_SNDBUF: {}", e)))?;
-    }
-    if let Some(s) = recv_buf {
-        socket
-            .set_recv_buffer_size(s)
-            .map_err(|e| TransferError::NetworkError(format!("SO_RCVBUF: {}", e)))?;
-    }
-    socket
-        .set_nodelay(true)
-        .map_err(|e| TransferError::NetworkError(format!("TCP_NODELAY: {}", e)))?;
-    Ok(())
-}
-
-/// Opens TCP data streams by connecting to base_port+1, base_port+2, ... Coordinator calls open_stream() on demand.
-pub struct TcpStreamOpener {
-    addr: SocketAddr,
-    next_port: AtomicU16,
-    max: usize,
-    config: TransferConfig,
-    #[cfg(feature = "tls")]
-    client_config: Option<std::sync::Arc<rustls::ClientConfig>>,
-}
-
-#[async_trait]
-impl StreamOpener for TcpStreamOpener {
-    async fn open_stream(&self) -> Result<Box<dyn Stream>, TransferError> {
-        let port = self.next_port.fetch_add(1, Ordering::SeqCst);
-        let data_addr = SocketAddr::new(self.addr.ip(), port);
-        let socket = Socket::new(Domain::IPV4, Type::STREAM, None)
-            .map_err(|e| TransferError::NetworkError(format!("Socket: {}", e)))?;
-        configure_tcp_socket(
-            &socket,
-            self.config.socket_send_buffer_size,
-            self.config.socket_recv_buffer_size,
-        )?;
-        socket
-            .connect(&data_addr.into())
-            .map_err(|e| TransferError::NetworkError(format!("Connect: {}", e)))?;
-        socket
-            .set_nonblocking(true)
-            .map_err(|e| TransferError::NetworkError(format!("Nonblocking: {}", e)))?;
-        let std_stream = std::net::TcpStream::from(socket);
-        let stream = TokioTcpStream::from_std(std_stream)
-            .map_err(|e| TransferError::NetworkError(format!("Tokio stream: {}", e)))?;
-        #[cfg(feature = "tls")]
-        let stream = {
-            if let Some(ref cfg) = self.client_config {
-                let name = if data_addr.ip().is_loopback() {
-                    rustls::pki_types::ServerName::try_from("localhost".to_string())
-                        .map_err(|e| TransferError::ProtocolError(format!("ServerName: {}", e)))?
-                } else {
-                    rustls::pki_types::ServerName::from(data_addr.ip())
-                };
-                let connector = tokio_rustls::TlsConnector::from(cfg.clone());
-                let tls_stream = connector
-                    .connect(name, stream)
-                    .await
-                    .map_err(|e| TransferError::NetworkError(format!("TLS connect data: {}", e)))?;
-                TcpStreamImpl::new_tls(tls_stream)
-            } else {
-                TcpStreamImpl::new(stream)
-            }
-        };
-        #[cfg(not(feature = "tls"))]
-        let stream = TcpStreamImpl::new(stream);
-        Ok(Box::new(stream))
-    }
-
-    fn max_streams(&self) -> usize {
-        self.max
-    }
-}
-
-#[async_trait]
-impl Transport for TcpTransport {
-    async fn connect(&self, addr: SocketAddr) -> Result<Box<dyn Connection>, TransferError> {
-        let socket = Socket::new(Domain::IPV4, Type::STREAM, None)
-            .map_err(|e| TransferError::NetworkError(format!("Socket: {}", e)))?;
-        configure_tcp_socket(
-            &socket,
-            self.config.socket_send_buffer_size,
-            self.config.socket_recv_buffer_size,
-        )?;
-        socket
-            .connect(&addr.into())
-            .map_err(|e| TransferError::NetworkError(format!("Connect: {}", e)))?;
-        socket
-            .set_nonblocking(true)
-            .map_err(|e| TransferError::NetworkError(format!("Nonblocking: {}", e)))?;
-        let std_stream = std::net::TcpStream::from(socket);
-        let stream = TokioTcpStream::from_std(std_stream)
-            .map_err(|e| TransferError::NetworkError(format!("Tokio stream: {}", e)))?;
-        #[cfg(feature = "tls")]
-        let stream = {
-            if let Some(ref cfg) = self.client_config {
-                let name = Self::server_name(addr)?;
-                let connector = tokio_rustls::TlsConnector::from(cfg.clone());
-                let tls_stream = connector
-                    .connect(name, stream)
-                    .await
-                    .map_err(|e| TransferError::NetworkError(format!("TLS connect: {}", e)))?;
-                TcpStreamImpl::new_tls(tls_stream)
-            } else {
-                TcpStreamImpl::new(stream)
-            }
-        };
-        #[cfg(not(feature = "tls"))]
-        let stream = TcpStreamImpl::new(stream);
-        Ok(Box::new(TcpConnection {
-            stream: std::sync::Mutex::new(Some(stream)),
-            platform: Self::platform(),
-        }))
-    }
-
-    async fn listen(&self, addr: SocketAddr) -> Result<Box<dyn Listener>, TransferError> {
-        let socket = Socket::new(Domain::IPV4, Type::STREAM, None)
-            .map_err(|e| TransferError::NetworkError(format!("Socket: {}", e)))?;
-        configure_tcp_socket(
-            &socket,
-            self.config.socket_send_buffer_size,
-            self.config.socket_recv_buffer_size,
-        )?;
-        socket
-            .bind(&addr.into())
-            .map_err(|e| TransferError::NetworkError(format!("Bind: {}", e)))?;
-        socket
-            .listen(128)
-            .map_err(|e| TransferError::NetworkError(format!("Listen: {}", e)))?;
-        socket
-            .set_nonblocking(true)
-            .map_err(|e| TransferError::NetworkError(format!("Nonblocking: {}", e)))?;
-        let std_listener = std::net::TcpListener::from(socket);
-        let listener = TokioTcpListener::from_std(std_listener)
-            .map_err(|e| TransferError::NetworkError(format!("Tokio listener: {}", e)))?;
-        Ok(Box::new(TcpListenerImpl {
-            listener,
-            platform: Self::platform(),
-        }))
-    }
-
-    async fn connect_for_transfer(
-        &self,
-        addr: SocketAddr,
-        _num_streams: usize,
-        max_streams: usize,
-    ) -> Result<(TransferMetaChannels, Arc<dyn StreamOpener>), TransferError> {
-        let socket = Socket::new(Domain::IPV4, Type::STREAM, None)
-            .map_err(|e| TransferError::NetworkError(format!("Socket: {}", e)))?;
-        configure_tcp_socket(
-            &socket,
-            self.config.socket_send_buffer_size,
-            self.config.socket_recv_buffer_size,
-        )?;
-        socket
-            .connect(&addr.into())
-            .map_err(|e| TransferError::NetworkError(format!("Connect: {}", e)))?;
-        socket
-            .set_nonblocking(true)
-            .map_err(|e| TransferError::NetworkError(format!("Nonblocking: {}", e)))?;
-        let std_stream = std::net::TcpStream::from(socket);
-        let meta_stream = TokioTcpStream::from_std(std_stream)
-            .map_err(|e| TransferError::NetworkError(format!("Tokio stream: {}", e)))?;
-        #[cfg(feature = "tls")]
-        let meta = {
-            if let Some(ref cfg) = self.client_config {
-                let name = Self::server_name(addr)?;
-                let connector = tokio_rustls::TlsConnector::from(cfg.clone());
-                let tls_stream = connector
-                    .connect(name, meta_stream)
-                    .await
-                    .map_err(|e| TransferError::NetworkError(format!("TLS connect metadata: {}", e)))?;
-                let (r, w) = tokio::io::split(tls_stream);
-                TransferMetaChannels {
-                    reader: Box::new(r),
-                    writer: Box::new(w),
-                }
-            } else {
-                let (r, w) = tokio::io::split(meta_stream);
-                TransferMetaChannels {
-                    reader: Box::new(r),
-                    writer: Box::new(w),
-                }
-            }
-        };
-        #[cfg(not(feature = "tls"))]
-        let (reader, writer) = tokio::io::split(meta_stream);
-        #[cfg(not(feature = "tls"))]
-        let meta = TransferMetaChannels {
-            reader: Box::new(reader),
-            writer: Box::new(writer),
-        };
-        let opener = TcpStreamOpener {
-            addr,
-            next_port: AtomicU16::new(addr.port() + 1),
-            max: max_streams,
-            config: self.config.clone(),
-            #[cfg(feature = "tls")]
-            client_config: self.client_config.clone(),
-        };
-        Ok((meta, Arc::new(opener)))
-    }
-
-    async fn open_data_connections(
-        &self,
-        addr: SocketAddr,
-        num: usize,
-    ) -> Result<Vec<Box<dyn Stream>>, TransferError> {
-        let base_port = addr.port();
-        let ip = addr.ip();
-        let send_buf = self.config.socket_send_buffer_size;
-        let recv_buf = self.config.socket_recv_buffer_size;
-        let streams: Vec<TokioTcpStream> = tokio::task::spawn_blocking(move || {
-            let mut out = Vec::with_capacity(num);
-            for i in 0..num {
-                let data_addr = SocketAddr::new(ip, base_port + 1 + i as u16);
-                let socket = Socket::new(Domain::IPV4, Type::STREAM, None)
-                    .map_err(|e| TransferError::NetworkError(format!("Socket: {}", e)))?;
-                configure_tcp_socket(&socket, send_buf, recv_buf)?;
-                socket
-                    .connect(&data_addr.into())
-                    .map_err(|e| TransferError::NetworkError(format!("Connect: {}", e)))?;
-                socket
-                    .set_nonblocking(true)
-                    .map_err(|e| TransferError::NetworkError(format!("Nonblocking: {}", e)))?;
-                let std_stream = std::net::TcpStream::from(socket);
-                let stream = TokioTcpStream::from_std(std_stream)
-                    .map_err(|e| TransferError::NetworkError(format!("Tokio stream: {}", e)))?;
-                out.push(stream);
-            }
-            Ok::<_, TransferError>(out)
+pub fn listen_tcp(addr: SocketAddr, bufs: &SocketBuffers) -> Result<TcpListener, TransferError> {
+    bind_socket(addr, Type::STREAM, Protocol::TCP, bufs)
+        .and_then(|s| {
+            s.listen(1024)?;
+            TcpListener::from_std(s.into())
         })
-        .await
-        .map_err(|e| TransferError::NetworkError(format!("TCP connect task panicked: {:?}", e)))??;
-        let data_streams = streams
-            .into_iter()
-            .map(|s| Box::new(TcpStreamImpl::new(s)) as Box<dyn Stream>)
-            .collect();
-        Ok(data_streams)
-    }
+        .map_err(net(format!("cannot listen on TCP {addr}")))
 }
 
-/// Create a transport: QUIC or TCP.
-/// When `server_addr` is `Some` and `force_tcp` is false, runs bandwidth probes for both TCP and QUIC
-/// and picks QUIC if its bandwidth is within 10% of TCP (for connection migration, mobile); otherwise TCP.
-/// When `server_addr` is `None`, uses QUIC if QuicTransport::probe() succeeds, else TCP.
-pub async fn create_transport(
-    config: &TransferConfig,
+fn quic_transport_config() -> Arc<TransportConfig> {
+    const MIB: u32 = 1024 * 1024;
+    let mut t = TransportConfig::default();
+    t.max_concurrent_uni_streams(0u8.into());
+    t.max_concurrent_bidi_streams((crate::config::MAX_STREAMS as u32 + 8).into());
+    t.stream_receive_window((16 * MIB).into());
+    t.receive_window((64 * MIB).into());
+    t.send_window(64 * MIB as u64);
+    t.keep_alive_interval(Some(Duration::from_secs(5)));
+    t.max_idle_timeout(Some(VarInt::from_u32(30_000).into()));
+    // All streams share the connection's congestion window. With quinn's default, CUBIC, 0.1% packet
+    // loss at 40 ms RTT holds the whole transfer to about 2 MiB/s; BBR fills the link.
+    t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    Arc::new(t)
+}
+
+/// Bind the QUIC endpoint.
+pub fn listen_quic(addr: SocketAddr, tls: Arc<rustls::ServerConfig>) -> Result<Endpoint, TransferError> {
+    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
+        .map_err(|e| TransferError::Tls(format!("QUIC server config: {e}")))?;
+    let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    config.transport_config(quic_transport_config());
+    bind_socket(addr, Type::DGRAM, Protocol::UDP, &SocketBuffers::default())
+        .and_then(|s| Endpoint::new(EndpointConfig::default(), Some(config), s.into(), Arc::new(quinn::TokioRuntime)))
+        .map_err(net(format!("cannot listen on UDP {addr}")))
+}
+
+/// One bidirectional QUIC stream. The halves are independent, so reading never blocks writing.
+pub fn quic_stream(send: quinn::SendStream, recv: quinn::RecvStream) -> BoxStream {
+    Box::new(tokio::io::join(recv, send))
+}
+
+pub fn quic_binding(conn: &quinn::Connection) -> Result<[u8; 32], TransferError> {
+    let mut out = [0u8; 32];
+    conn.export_keying_material(&mut out, EXPORTER_LABEL, &[])
+        .map_err(|_| TransferError::Tls("QUIC keying material unavailable".into()))?;
+    Ok(out)
+}
+
+pub fn tls_binding<Data>(conn: &rustls::ConnectionCommon<Data>) -> Result<[u8; 32], TransferError> {
+    conn.export_keying_material([0u8; 32], EXPORTER_LABEL, Some(&[]))
+        .map_err(|e| TransferError::Tls(format!("TLS keying material: {e}")))
+}
+
+// ---- client ----
+
+#[derive(Debug, Clone, Default)]
+pub struct ConnectOptions {
+    pub token: Option<String>,
+    /// `None`: plaintext TCP.
+    pub trust: Option<ServerTrust>,
+    /// With `trust`: use TLS over TCP instead of trying QUIC first.
+    pub force_tcp: bool,
+    pub socket_buffers: SocketBuffers,
+}
+
+struct Quic {
+    endpoint: Endpoint,
+    conn: quinn::Connection,
+}
+
+enum Route {
+    Tcp(SocketAddr),
+    Quic(Quic),
+}
+
+/// Opens authenticated streams to one server.
+pub struct Connector {
+    host: String,
+    addrs: Vec<SocketAddr>,
+    key: Option<AuthKey>,
+    tls: Option<Arc<rustls::ClientConfig>>,
+    mutual_tls: bool,
     force_tcp: bool,
-    server_addr: Option<SocketAddr>,
-) -> Box<dyn Transport> {
-    if force_tcp {
-        return Box::new(TcpTransport::new(config.clone()));
+    bufs: SocketBuffers,
+    /// Chosen on first use and kept, so that all streams of a transfer take the same path.
+    route: Mutex<Option<Route>>,
+}
+
+impl Connector {
+    pub async fn new(host: &str, port: u16, opts: &ConnectOptions) -> Result<Self, TransferError> {
+        let addrs: Vec<_> = tokio::net::lookup_host((host, port)).await.map_err(net(host))?.collect();
+        if addrs.is_empty() {
+            return Err(TransferError::NetworkError(format!("{host}: no address found")));
+        }
+        Ok(Self {
+            host: host.to_string(),
+            addrs,
+            key: opts.token.as_deref().filter(|t| !t.is_empty()).map(AuthKey::new),
+            tls: opts.trust.as_ref().map(tls::client_config).transpose()?,
+            mutual_tls: matches!(opts.trust, Some(ServerTrust::MutualTls(_))),
+            force_tcp: opts.force_tcp || opts.trust.is_none(),
+            bufs: opts.socket_buffers,
+            route: Mutex::new(None),
+        })
     }
-    if let Some(addr) = server_addr {
-        let tcp_transport = TcpTransport::new(config.clone());
-        let tcp_bw = crate::tcp_transfer::probe_bandwidth_for_transport(
-            &tcp_transport as &dyn Transport,
-            addr,
-            config,
-        )
-        .await;
-        if let Ok(quic_transport) = crate::quinn_transport::QuicTransport::probe().await {
-            let quic_bw =
-                crate::tcp_transfer::probe_bandwidth_for_transport(&quic_transport as &dyn Transport, addr, config).await;
-            match (tcp_bw, quic_bw) {
-                (Some(tb), Some(qb)) if qb * 10 >= tb * 9 => {
-                    tracing::info!(
-                        tcp_bps = tb,
-                        quic_bps = qb,
-                        "Transport: QUIC (within 10% of TCP, preferred for migration/flaky links)"
-                    );
-                    return Box::new(quic_transport);
-                }
-                (Some(tb), Some(qb)) => {
-                    tracing::info!(
-                        tcp_bps = tb,
-                        quic_bps = qb,
-                        "Transport: TCP (default; not slower than scp baseline)"
-                    );
-                }
-                _ => {
-                    tracing::info!("Transport: TCP (probe failed or inconclusive)")
+
+    /// Name of the transport in use, for reports.
+    pub async fn transport_name(&self) -> &'static str {
+        match (&*self.route.lock().await, &self.tls) {
+            (Some(Route::Quic(_)), _) => "quic",
+            (_, Some(_)) => "tcp+tls",
+            (_, None) => "tcp",
+        }
+    }
+
+    /// Open a stream and authenticate. Returns the measured round-trip time.
+    pub async fn open(&self, role: Role) -> Result<(BoxStream, Duration), TransferError> {
+        let (mut stream, binding) = self.connect().await?;
+        let channel = Channel { binding, mutual_tls: self.mutual_tls };
+        let rtt =
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, client_handshake(&mut *stream, role, self.key.as_ref(), &channel))
+                .await??;
+        Ok((stream, rtt))
+    }
+
+    async fn connect(&self) -> Result<(BoxStream, [u8; 32]), TransferError> {
+        // Held only while picking a route; concurrent TCP connects are not serialised.
+        let (tcp_addr, first) = {
+            let mut route = self.route.lock().await;
+            let lost = matches!(&*route, Some(Route::Quic(q)) if q.conn.close_reason().is_some());
+            let mut first = None;
+            if route.is_none() || lost {
+                // A transfer that lost its QUIC connection reconnects with QUIC, not TCP.
+                let (picked, stream) = self.pick_route(lost).await?;
+                *route = Some(picked);
+                first = stream;
+            }
+            match route.as_ref().expect("just set") {
+                Route::Tcp(addr) => (*addr, first),
+                Route::Quic(q) => {
+                    let conn = q.conn.clone();
+                    drop(route);
+                    let (send, recv) =
+                        conn.open_bi().await.map_err(|e| TransferError::NetworkError(format!("QUIC: {e}")))?;
+                    return Ok((quic_stream(send, recv), quic_binding(&conn)?));
                 }
             }
-        } else {
-            tracing::info!("Transport: TCP (QUIC probe unavailable)")
+        };
+        let stream = match first {
+            Some(s) => s,
+            None => self.connect_tcp(tcp_addr).await?,
+        };
+        let Some(config) = &self.tls else {
+            return Ok((Box::new(stream), [0; 32]));
+        };
+        let connector = tokio_rustls::TlsConnector::from(config.clone());
+        let stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, connector.connect(self.server_name()?, stream))
+            .await?
+            .map_err(|e| TransferError::Tls(format!("handshake with {}: {e}", self.host)))?;
+        let binding = tls_binding(stream.get_ref().1)?;
+        Ok((Box::new(stream), binding))
+    }
+
+    fn server_name(&self) -> Result<ServerName<'static>, TransferError> {
+        ServerName::try_from(self.host.clone()).map_err(|_| TransferError::Tls(format!("invalid host {}", self.host)))
+    }
+
+    /// Decide between QUIC and TCP. For TCP, also returns the connection that proved it works.
+    async fn pick_route(&self, quic_only: bool) -> Result<(Route, Option<TcpStream>), TransferError> {
+        if let (false, Some(tls)) = (self.force_tcp, &self.tls) {
+            match self.connect_quic(tls).await {
+                Ok(q) => return Ok((Route::Quic(q), None)),
+                Err(e) if quic_only || !e.is_transient() => return Err(e),
+                // The fallback is TLS with the same verification, never plaintext.
+                Err(e) => tracing::info!("QUIC unavailable ({e}); using TLS over TCP"),
+            }
         }
-        return Box::new(tcp_transport);
+        let mut last = None;
+        for &addr in &self.addrs {
+            match self.connect_tcp(addr).await {
+                Ok(s) => return Ok((Route::Tcp(addr), Some(s))),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.expect("addrs is not empty"))
     }
-    if let Ok(quic) = crate::quinn_transport::QuicTransport::probe().await {
-        return Box::new(quic);
+
+    async fn connect_tcp(&self, addr: SocketAddr) -> Result<TcpStream, TransferError> {
+        let what = || format!("connecting to {addr}");
+        let socket = if addr.is_ipv4() { tokio::net::TcpSocket::new_v4() } else { tokio::net::TcpSocket::new_v6() }
+            .map_err(net(what()))?;
+        self.bufs.apply(&SockRef::from(&socket)).map_err(net("socket buffers"))?;
+        let stream = tokio::time::timeout(CONNECT_TIMEOUT, socket.connect(addr))
+            .await
+            .map_err(|_| TransferError::NetworkError(format!("{}: timed out", what())))?
+            .map_err(net(what()))?;
+        tune_tcp(&stream);
+        Ok(stream)
     }
-    Box::new(TcpTransport::new(config.clone()))
+
+    async fn connect_quic(&self, tls: &Arc<rustls::ClientConfig>) -> Result<Quic, TransferError> {
+        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls.clone())
+            .map_err(|e| TransferError::Tls(format!("QUIC client config: {e}")))?;
+        let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+        config.transport_config(quic_transport_config());
+        let mut last = None;
+        for &addr in &self.addrs {
+            let local: SocketAddr =
+                if addr.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
+            let endpoint = Endpoint::client(local).map_err(net("QUIC socket"))?;
+            let connecting = endpoint
+                .connect_with(config.clone(), addr, &self.host)
+                .map_err(|e| TransferError::NetworkError(format!("QUIC: {e}")))?;
+            match tokio::time::timeout(QUIC_CONNECT_TIMEOUT, connecting).await {
+                Ok(Ok(conn)) => return Ok(Quic { endpoint, conn }),
+                // Certificate problems must surface, not trigger a fallback.
+                Ok(Err(quinn::ConnectionError::TransportError(e))) => {
+                    return Err(TransferError::Tls(format!("QUIC handshake with {}: {e}", self.host)))
+                }
+                Ok(Err(e)) => last = Some(TransferError::NetworkError(format!("QUIC to {addr}: {e}"))),
+                Err(_) => last = Some(TransferError::NetworkError(format!("QUIC to {addr}: timed out"))),
+            }
+        }
+        Err(last.expect("addrs is not empty"))
+    }
+
+    /// Close the QUIC connection, if any, letting the server know.
+    pub async fn close(&self) {
+        if let Some(Route::Quic(q)) = self.route.lock().await.take() {
+            q.conn.close(0u8.into(), b"done");
+            let _ = tokio::time::timeout(Duration::from_secs(1), q.endpoint.wait_idle()).await;
+        }
+    }
 }

@@ -1,174 +1,299 @@
-//! TCP mutual TLS: cert generation (rcgen), server/client configs (rustls), optional wrapping of TCP streams.
-//! Enabled with the `tls` feature.
+//! TLS configuration shared by TCP and QUIC.
+//!
+//! * Servers started with `--tls` present `server.pem` and require client certificates issued by
+//!   `ca.pem` (mutual TLS).
+//! * Servers without it still offer encryption, using a persistent self-signed identity that
+//!   clients can pin by fingerprint (`--pin`).
+//!
+//! TLS 1.3 only.
 
 use crate::error::TransferError;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{aws_lc_rs::default_provider, verify_tls13_signature, CryptoProvider};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::server::WebPkiClientVerifier;
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme};
 use std::path::Path;
 use std::sync::Arc;
 
-#[cfg(feature = "tls")]
-mod imp {
-    use super::*;
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-    use rustls::server::WebPkiClientVerifier;
-    use rustls::ClientConfig;
-    use rustls::RootCertStore;
-    use rustls::ServerConfig;
-    use std::fs;
-    use std::io::BufReader;
+const ALPN: &[u8] = b"shift/2";
+/// Label for the exported keying material that authentication proofs are bound to.
+pub const EXPORTER_LABEL: &[u8] = b"EXPORTER-shift-v2-auth";
+/// Used when `tls-keygen` is given no `--san`.
+pub const DEFAULT_SANS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
 
-    /// A leaf certificate: its CA-signed DER bytes paired with the rcgen cert (which holds the key).
-    type SignedCert = (Vec<u8>, rcgen::Certificate);
+pub type Fingerprint = [u8; 32];
 
-    fn ca_and_certs() -> Result<(rcgen::Certificate, SignedCert, SignedCert), TransferError> {
-        use rcgen::CertificateParams;
+fn tls(context: impl std::fmt::Display) -> impl FnOnce(String) -> TransferError {
+    move |e| TransferError::Tls(format!("{context}: {e}"))
+}
 
-        let mut ca_params = CertificateParams::new(vec!["shift-ca".to_string()]);
-        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        ca_params.distinguished_name = rcgen::DistinguishedName::new();
-        let ca_cert = rcgen::Certificate::from_params(ca_params)
-            .map_err(|e| TransferError::ProtocolError(format!("CA cert: {}", e)))?;
+/// SHA-256 of a DER certificate.
+pub fn fingerprint(cert: &CertificateDer<'_>) -> Fingerprint {
+    let digest = ring::digest::digest(&ring::digest::SHA256, cert);
+    digest.as_ref().try_into().expect("SHA-256 is 32 bytes")
+}
 
-        let server_params = CertificateParams::new(vec![
-            "localhost".to_string(),
-            "127.0.0.1".to_string(),
-            "shift-server".to_string(),
-        ]);
-        let server_cert = rcgen::Certificate::from_params(server_params)
-            .map_err(|e| TransferError::ProtocolError(format!("Server cert: {}", e)))?;
-        let server_signed_der = server_cert.serialize_der_with_signer(&ca_cert)
-            .map_err(|e| TransferError::ProtocolError(format!("Server sign: {}", e)))?;
-
-        let client_params = CertificateParams::new(vec!["shift-client".to_string()]);
-        let client_cert = rcgen::Certificate::from_params(client_params)
-            .map_err(|e| TransferError::ProtocolError(format!("Client cert: {}", e)))?;
-        let client_signed_der = client_cert.serialize_der_with_signer(&ca_cert)
-            .map_err(|e| TransferError::ProtocolError(format!("Client sign: {}", e)))?;
-
-        Ok((ca_cert, (server_signed_der, server_cert), (client_signed_der, client_cert)))
+/// Parse a hex fingerprint; colons and case are ignored.
+pub fn parse_fingerprint(s: &str) -> Result<Fingerprint, TransferError> {
+    let hex: Vec<u32> = s
+        .chars()
+        .filter(|c| *c != ':')
+        .map(|c| c.to_digit(16))
+        .collect::<Option<_>>()
+        .filter(|h: &Vec<u32>| h.len() == 64)
+        .ok_or_else(|| TransferError::Tls("fingerprint must be 64 hex digits (SHA-256)".into()))?;
+    let mut out = [0u8; 32];
+    for (o, pair) in out.iter_mut().zip(hex.chunks(2)) {
+        *o = (pair[0] << 4 | pair[1]) as u8;
     }
+    Ok(out)
+}
 
-    fn cert_der(der: &[u8]) -> CertificateDer<'static> {
-        CertificateDer::from(der.to_vec())
-    }
+// ---- key generation ----
 
-    fn key_der(cert: &rcgen::Certificate) -> PrivateKeyDer<'static> {
-        PrivateKeyDer::try_from(cert.serialize_private_key_der()).unwrap()
-    }
+fn write_key(path: &Path, pem: &str) -> Result<(), TransferError> {
+    crate::utils::write_private(path, pem.as_bytes()).map_err(|e| tls(path.display())(e.to_string()))
+}
 
-    fn der_to_pem(der: &[u8], label: &str) -> String {
-        const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut b64 = Vec::new();
-        for chunk in der.chunks(3) {
-            let n = (chunk[0] as usize) << 16
-                | (chunk.get(1).copied().unwrap_or(0) as usize) << 8
-                | chunk.get(2).copied().unwrap_or(0) as usize;
-            b64.push(TABLE[(n >> 18) & 63]);
-            b64.push(TABLE[(n >> 12) & 63]);
-            b64.push(if chunk.len() > 1 { TABLE[(n >> 6) & 63] } else { b'=' });
-            b64.push(if chunk.len() > 2 { TABLE[n & 63] } else { b'=' });
+/// Write a CA certificate plus CA-signed server and client certificates to `dir`.
+///
+/// The CA's private key is not kept, so all certificates of a deployment are issued together.
+pub fn keygen(dir: &Path, sans: &[String], overwrite: bool) -> Result<(), TransferError> {
+    use rcgen::{BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa};
+    let gen = |e: rcgen::Error| TransferError::Tls(format!("generating certificates: {e}"));
+    let sans: Vec<String> =
+        if sans.is_empty() { DEFAULT_SANS.iter().map(|s| s.to_string()).collect() } else { sans.to_vec() };
+
+    let mut ca = CertificateParams::new(Vec::new());
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca.distinguished_name.push(DnType::CommonName, "shift CA");
+    let ca = Certificate::from_params(ca).map_err(gen)?;
+    let leaf = |names: Vec<String>, cn: &str, usage| {
+        let mut p = CertificateParams::new(names);
+        p.distinguished_name.push(DnType::CommonName, cn);
+        p.extended_key_usages = vec![usage];
+        Certificate::from_params(p).map_err(gen)
+    };
+    let server = leaf(sans, "shift server", ExtendedKeyUsagePurpose::ServerAuth)?;
+    let client = leaf(vec!["shift-client".into()], "shift client", ExtendedKeyUsagePurpose::ClientAuth)?;
+
+    const FILES: [&str; 5] = ["ca.pem", "server.pem", "server-key.pem", "client.pem", "client-key.pem"];
+    std::fs::create_dir_all(dir)?;
+    for name in FILES {
+        let path = dir.join(name);
+        if path.exists() {
+            if !overwrite {
+                return Err(TransferError::Tls(format!(
+                    "{} already exists; use --overwrite to replace all certificates",
+                    path.display()
+                )));
+            }
+            // Remove rather than truncate, so the new key does not inherit loose permissions.
+            std::fs::remove_file(path)?;
         }
-        let line: String = b64.chunks(64).map(|c| std::str::from_utf8(c).unwrap()).collect::<Vec<_>>().join("\n");
-        format!("-----BEGIN {}-----\n{}\n-----END {}-----", label, line, label)
     }
+    std::fs::write(dir.join(FILES[0]), ca.serialize_pem().map_err(gen)?)?;
+    std::fs::write(dir.join(FILES[1]), server.serialize_pem_with_signer(&ca).map_err(gen)?)?;
+    write_key(&dir.join(FILES[2]), &server.serialize_private_key_pem())?;
+    std::fs::write(dir.join(FILES[3]), client.serialize_pem_with_signer(&ca).map_err(gen)?)?;
+    write_key(&dir.join(FILES[4]), &client.serialize_private_key_pem())?;
+    Ok(())
+}
 
-    /// Generate CA, server, and client certs and write PEM files to `dir`.
-    pub fn keygen(dir: &Path) -> Result<(), TransferError> {
-        let (ca_cert, (server_der, server_cert), (client_der, client_cert)) = ca_and_certs()?;
-        fs::create_dir_all(dir).map_err(TransferError::Io)?;
-        fs::write(dir.join("ca.pem"), ca_cert.serialize_pem().unwrap().as_bytes())?;
-        fs::write(dir.join("server.pem"), der_to_pem(&server_der, "CERTIFICATE").as_bytes())?;
-        fs::write(dir.join("server-key.pem"), server_cert.serialize_private_key_pem().as_bytes())?;
-        fs::write(dir.join("client.pem"), der_to_pem(&client_der, "CERTIFICATE").as_bytes())?;
-        fs::write(dir.join("client-key.pem"), client_cert.serialize_private_key_pem().as_bytes())?;
-        Ok(())
+// ---- loading ----
+
+type Identity = (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>);
+
+fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, TransferError> {
+    let certs = CertificateDer::pem_file_iter(path)
+        .and_then(|it| it.collect::<Result<Vec<_>, _>>())
+        .map_err(|e| tls(path.display())(e.to_string()))?;
+    if certs.is_empty() {
+        return Err(tls(path.display())("no certificate found".into()));
     }
+    Ok(certs)
+}
 
-    fn load_pem_cert(path: &Path) -> Result<Vec<CertificateDer<'static>>, TransferError> {
-        let data = fs::read(path)?;
-        let mut reader = BufReader::new(data.as_slice());
-        let certs = rustls_pemfile::certs(&mut reader)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| TransferError::ProtocolError(format!("PEM cert: {}", e)))?;
-        Ok(certs.into_iter().collect())
+fn load_identity(cert: &Path, key: &Path) -> Result<Identity, TransferError> {
+    let key = PrivateKeyDer::from_pem_file(key).map_err(|e| tls(key.display())(e.to_string()))?;
+    Ok((load_certs(cert)?, key))
+}
+
+fn load_roots(dir: &Path) -> Result<Arc<RootCertStore>, TransferError> {
+    let path = dir.join("ca.pem");
+    let mut roots = RootCertStore::empty();
+    for cert in load_certs(&path)? {
+        roots.add(cert).map_err(|e| tls(path.display())(e.to_string()))?;
     }
+    Ok(Arc::new(roots))
+}
 
-    fn load_pem_key(path: &Path) -> Result<PrivateKeyDer<'static>, TransferError> {
-        let data = fs::read(path)?;
-        let mut reader = BufReader::new(data.as_slice());
-        let key = rustls_pemfile::private_key(&mut reader)
-            .map_err(|e| TransferError::ProtocolError(format!("PEM key: {}", e)))?
-            .ok_or_else(|| TransferError::ProtocolError("No private key in file".to_string()))?;
-        Ok(key)
-    }
+fn provider() -> Arc<CryptoProvider> {
+    Arc::new(default_provider())
+}
 
-    /// Build server config with mutual TLS: server cert from dir, client certs verified by CA in dir.
-    pub fn server_config_from_dir(dir: &Path) -> Result<Arc<ServerConfig>, TransferError> {
-        let ca_certs = load_pem_cert(&dir.join("ca.pem"))?;
-        let mut root_store = RootCertStore::empty();
-        for cert in &ca_certs {
-            root_store.add(cert.clone()).map_err(|e| {
-                TransferError::ProtocolError(format!("CA cert add: {}", e))
-            })?;
+/// Mutual TLS server configuration from a `tls-keygen` directory.
+pub fn mutual_server_config(dir: &Path) -> Result<Arc<ServerConfig>, TransferError> {
+    let (certs, key) = load_identity(&dir.join("server.pem"), &dir.join("server-key.pem"))?;
+    let verifier = WebPkiClientVerifier::builder_with_provider(load_roots(dir)?, provider())
+        .build()
+        .map_err(|e| tls("client verifier")(e.to_string()))?;
+    let mut config = ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .and_then(|b| b.with_client_cert_verifier(verifier).with_single_cert(certs, key))
+        .map_err(|e| tls("server certificate")(e.to_string()))?;
+    config.alpn_protocols = vec![ALPN.to_vec()];
+    Ok(Arc::new(config))
+}
+
+/// Server configuration using the self-signed identity in `state_dir`, created on first use.
+/// Clients authenticate by token and verify the server by the returned fingerprint.
+pub fn self_signed_server_config(state_dir: &Path) -> Result<(Arc<ServerConfig>, Fingerprint), TransferError> {
+    let (cert, key) = (state_dir.join("identity.pem"), state_dir.join("identity-key.pem"));
+    if !cert.exists() || !key.exists() {
+        let id = rcgen::generate_simple_self_signed(vec!["shift-server".into()])
+            .map_err(|e| tls("generating identity")(e.to_string()))?;
+        std::fs::create_dir_all(state_dir)?;
+        if key.exists() {
+            std::fs::remove_file(&key)?;
         }
-        let client_verifier = WebPkiClientVerifier::builder(Arc::new(root_store))
-            .build()
-            .map_err(|e| TransferError::ProtocolError(format!("Client verifier: {}", e)))?;
-        let server_certs = load_pem_cert(&dir.join("server.pem"))?;
-        let server_key = load_pem_key(&dir.join("server-key.pem"))?;
-        let config = ServerConfig::builder()
-            .with_client_cert_verifier(client_verifier)
-            .with_single_cert(server_certs, server_key)
-            .map_err(|e| TransferError::ProtocolError(format!("ServerConfig: {}", e)))?;
-        Ok(Arc::new(config))
+        write_key(&key, &id.serialize_private_key_pem())?;
+        std::fs::write(&cert, id.serialize_pem().map_err(|e| tls("generating identity")(e.to_string()))?)?;
     }
+    let (certs, key) = load_identity(&cert, &key)?;
+    let print = fingerprint(&certs[0]);
+    let mut config = ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .and_then(|b| b.with_no_client_auth().with_single_cert(certs, key))
+        .map_err(|e| tls("server identity")(e.to_string()))?;
+    config.alpn_protocols = vec![ALPN.to_vec()];
+    Ok((Arc::new(config), print))
+}
 
-    /// Build client config with mutual TLS: client cert from dir, server verified by CA in dir.
-    pub fn client_config_from_dir(dir: &Path) -> Result<Arc<ClientConfig>, TransferError> {
-        let ca_certs = load_pem_cert(&dir.join("ca.pem"))?;
-        let mut root_store = RootCertStore::empty();
-        for cert in &ca_certs {
-            root_store.add(cert.clone()).map_err(|e| {
-                TransferError::ProtocolError(format!("CA cert add: {}", e))
-            })?;
+/// How a client decides whether to trust the server's certificate.
+#[derive(Debug, Clone)]
+pub enum ServerTrust {
+    /// Verify against the CA in this directory and present its client certificate.
+    MutualTls(std::path::PathBuf),
+    /// Accept exactly this certificate.
+    Pinned(Fingerprint),
+    /// Accept anything. Exposes the transfer to interception.
+    Insecure,
+}
+
+pub fn client_config(trust: &ServerTrust) -> Result<Arc<ClientConfig>, TransferError> {
+    let builder = ClientConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| tls("client config")(e.to_string()))?;
+    let pinned =
+        |fingerprint| Arc::new(CertVerifier { fingerprint, provider: provider() }) as Arc<dyn ServerCertVerifier>;
+    let mut config = match trust {
+        ServerTrust::MutualTls(dir) => {
+            let (certs, key) = load_identity(&dir.join("client.pem"), &dir.join("client-key.pem"))?;
+            builder
+                .with_root_certificates(load_roots(dir)?)
+                .with_client_auth_cert(certs, key)
+                .map_err(|e| tls("client certificate")(e.to_string()))?
         }
-        let client_certs = load_pem_cert(&dir.join("client.pem"))?;
-        let client_key = load_pem_key(&dir.join("client-key.pem"))?;
-        let config = ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_client_auth_cert(client_certs, client_key)
-            .map_err(|e| TransferError::ProtocolError(format!("ClientConfig: {}", e)))?;
-        Ok(Arc::new(config))
+        ServerTrust::Pinned(print) => {
+            builder.dangerous().with_custom_certificate_verifier(pinned(Some(*print))).with_no_client_auth()
+        }
+        ServerTrust::Insecure => {
+            builder.dangerous().with_custom_certificate_verifier(pinned(None)).with_no_client_auth()
+        }
+    };
+    config.alpn_protocols = vec![ALPN.to_vec()];
+    Ok(Arc::new(config))
+}
+
+/// Checks the certificate against a pin, or not at all (`--insecure`). Either way the peer must
+/// prove possession of the certificate's key.
+#[derive(Debug)]
+struct CertVerifier {
+    fingerprint: Option<Fingerprint>,
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for CertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        match self.fingerprint {
+            Some(want) if want != fingerprint(end_entity) => {
+                Err(rustls::Error::General("server certificate does not match the pinned fingerprint".into()))
+            }
+            _ => Ok(ServerCertVerified::assertion()),
+        }
     }
 
-    /// Generate in-memory server and client configs (for tests or when cert dir not used).
-    pub fn generate_configs() -> Result<(Arc<ServerConfig>, Arc<ClientConfig>), TransferError> {
-        let (ca_cert, (server_der, server_cert), (client_der, client_cert)) = ca_and_certs()?;
-        let ca_der = ca_cert.serialize_der().map_err(|e| TransferError::ProtocolError(format!("CA serialize: {}", e)))?;
-        let mut root_store_server = RootCertStore::empty();
-        root_store_server.add(cert_der(&ca_der)).map_err(|e| TransferError::ProtocolError(format!("CA add: {}", e)))?;
-        let client_verifier = WebPkiClientVerifier::builder(Arc::new(root_store_server))
-            .build()
-            .map_err(|e| TransferError::ProtocolError(format!("Client verifier: {}", e)))?;
-        let mut root_store_client = RootCertStore::empty();
-        root_store_client.add(cert_der(&ca_der)).map_err(|e| TransferError::ProtocolError(format!("CA add client: {}", e)))?;
-        let server_config = ServerConfig::builder()
-            .with_client_cert_verifier(client_verifier)
-            .with_single_cert(vec![cert_der(&server_der)], key_der(&server_cert))
-            .map_err(|e| TransferError::ProtocolError(format!("ServerConfig: {}", e)))?;
-        let client_config = ClientConfig::builder()
-            .with_root_certificates(root_store_client)
-            .with_client_auth_cert(vec![cert_der(&client_der)], key_der(&client_cert))
-            .map_err(|e| TransferError::ProtocolError(format!("ClientConfig: {}", e)))?;
-        Ok((Arc::new(server_config), Arc::new(client_config)))
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("TLS 1.2 is not supported".into()))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider.signature_verification_algorithms.supported_schemes()
     }
 }
 
-#[cfg(feature = "tls")]
-pub use imp::{client_config_from_dir, generate_configs, keygen, server_config_from_dir};
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[cfg(not(feature = "tls"))]
-pub fn keygen(_dir: &Path) -> Result<(), TransferError> {
-    Err(TransferError::ProtocolError(
-        "TLS support not compiled in; build with --features tls".to_string(),
-    ))
+    #[test]
+    fn keygen_roundtrip_and_permissions() {
+        let d = tempfile::tempdir().unwrap();
+        keygen(d.path(), &["files.example.com".into(), "10.0.0.5".into()], false).unwrap();
+        mutual_server_config(d.path()).unwrap();
+        client_config(&ServerTrust::MutualTls(d.path().into())).unwrap();
+        #[cfg(unix)]
+        for key in ["server-key.pem", "client-key.pem"] {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(d.path().join(key)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{key}");
+        }
+        assert!(keygen(d.path(), &[], false).is_err(), "must not clobber existing keys");
+        keygen(d.path(), &[], true).unwrap();
+    }
+
+    #[test]
+    fn loading_errors_are_reported() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(mutual_server_config(d.path()).is_err());
+        assert!(client_config(&ServerTrust::MutualTls(d.path().into())).is_err());
+        keygen(d.path(), &[], false).unwrap();
+        std::fs::write(d.path().join("ca.pem"), "garbage").unwrap();
+        assert!(mutual_server_config(d.path()).is_err());
+    }
+
+    #[test]
+    fn self_signed_identity_is_stable() {
+        let d = tempfile::tempdir().unwrap();
+        let a = self_signed_server_config(d.path()).unwrap().1;
+        assert_eq!(a, self_signed_server_config(d.path()).unwrap().1);
+        let hex = crate::utils::to_hex(&a);
+        assert_eq!(parse_fingerprint(&hex.to_uppercase()).unwrap(), a);
+        assert!(parse_fingerprint(&hex[1..]).is_err());
+        assert!(parse_fingerprint(&"é".repeat(64)).is_err());
+    }
 }

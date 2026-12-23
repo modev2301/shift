@@ -77,3 +77,7 @@ wdt/
 # Test files
 test_file.bin
 *.test
+
+# shift working files
+*.shift.part
+*.shift_checkpoint*

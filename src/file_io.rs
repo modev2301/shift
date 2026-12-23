@@ -1,297 +1,97 @@
-//! Optimized file I/O operations with platform-specific optimizations.
-//!
-//! This module provides high-performance file I/O operations that leverage
-//! platform-specific features like O_DIRECT on Linux to bypass the page cache
-//! for large file transfers. When the `iouring` feature is enabled on Linux,
-//! use `FileReader::open_uring` and run the transfer inside `tokio_uring::start()`
-//! for io_uring-backed reads.
+//! Positional file I/O. Offsets are explicit, so threads can share one handle safely.
 
-use crate::error::TransferError;
 use std::fs::File;
-use std::path::Path;
-use std::sync::Arc;
+use std::io;
 
-/// Disk block size for alignment (typically 512 bytes or 4KB).
-/// O_DIRECT requires buffers and offsets to be aligned to this size.
-#[cfg(target_os = "linux")]
-const DISK_BLOCK_SIZE: usize = 4096;
-
-/// Opens a file for reading with optimized settings.
-///
-/// Uses standard file opening. O_DIRECT is not used because the transfer path
-/// uses read_at() from multiple workers with arbitrary offsets; O_DIRECT
-/// requires buffer pointer, size, and offset to be block-aligned (e.g. 4096),
-/// which would require an aligned buffer and aligned read sizes per call.
-///
-/// # Arguments
-///
-/// * `path` - Path to the file to open
-/// * `_file_size` - Size of the file in bytes (unused; kept for API compatibility)
-///
-/// # Returns
-///
-/// Returns a `File` handle for reading, or an error if the file cannot be opened.
-pub fn open_file_optimized(path: &Path, _file_size: u64) -> Result<File, TransferError> {
-    File::open(path).map_err(TransferError::Io)
+#[cfg(unix)]
+pub fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
 }
 
-/// Abstraction for reading at offset: either std `File` (pread/spawn_blocking) or
-/// io_uring-backed file when `iouring` feature and Linux. Use `FileReader::std()` for
-/// normal opens; use `FileReader::open_uring(path).await` inside `tokio_uring::start()` for uring.
-#[derive(Clone)]
-pub enum FileReader {
-    Std(Arc<File>),
-    #[cfg(all(feature = "iouring", target_os = "linux"))]
-    Uring(Arc<tokio_uring::fs::File>),
+/// Loops over short writes and retries `EINTR` (std's implementation).
+#[cfg(unix)]
+pub fn write_all_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::write_all_at(file, buf, offset)
 }
 
-impl FileReader {
-    pub fn std(file: File) -> Self {
-        FileReader::Std(Arc::new(file))
-    }
-
-    /// Open a file for reading using io_uring. Must be called from within `tokio_uring::start()`.
-    #[cfg(all(feature = "iouring", target_os = "linux"))]
-    pub async fn open_uring(path: &Path) -> Result<Self, TransferError> {
-        let file = tokio_uring::fs::File::open(path.to_path_buf())
-            .await
-            .map_err(|e| TransferError::Io(std::io::Error::new(std::io::ErrorKind::Other, e)))?;
-        Ok(FileReader::Uring(Arc::new(file)))
-    }
-
-    /// Async read at offset. For Std uses spawn_blocking(pread); for Uring uses uring read.
-    pub async fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize, TransferError> {
-        match self {
-            FileReader::Std(file) => {
-                let file = Arc::clone(file);
-                let mut vec = buf.to_vec();
-                let (n, returned) = tokio::task::spawn_blocking(move || {
-                    let n = read_at(&file, &mut vec, offset)?;
-                    Ok::<_, TransferError>((n, vec))
-                })
-                .await
-                .map_err(|e| TransferError::Io(std::io::Error::other(e)))??;
-                let n = n.min(buf.len());
-                buf[..n].copy_from_slice(&returned[..n]);
-                Ok(n)
+// `seek_read`/`seek_write` move the handle's cursor but take their own offset, so concurrent use
+// is fine as long as nobody relies on the cursor. Nothing here does.
+#[cfg(windows)]
+pub fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset += n as u64;
             }
-            #[cfg(all(feature = "iouring", target_os = "linux"))]
-            FileReader::Uring(file) => {
-                let buf_vec = buf.to_vec();
-                let (res, returned) = file.read_at(buf_vec, offset).await;
-                let n = res.map_err(|e| TransferError::Io(std::io::Error::new(std::io::ErrorKind::Other, e)))?;
-                let n = n.min(buf.len());
-                buf[..n].copy_from_slice(&returned[..n]);
-                Ok(n)
-            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
         }
     }
+    Ok(())
 }
 
-/// Reads data from a file at a specific offset using the most efficient method available.
-///
-/// On Unix systems, this uses `pread` for thread-safe, offset-based reads.
-/// On Windows, this uses `seek` + `read`.
-///
-/// # Arguments
-///
-/// * `file` - File handle to read from
-/// * `buffer` - Buffer to read into
-/// * `offset` - Offset in the file to read from
-///
-/// # Returns
-///
-/// Returns the number of bytes read, or an error if the read fails.
-pub fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> Result<usize, TransferError> {
+#[cfg(windows)]
+pub fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_write(buf, offset) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                buf = &buf[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Open (or create) a partial file read-write *without truncating*, sized to `size`.
+/// Returns the file and whether it already existed.
+pub fn open_part(path: &std::path::Path, size: u64) -> io::Result<(File, bool)> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
     {
-        use std::os::unix::io::AsRawFd;
-        let fd = file.as_raw_fd();
-        let result = unsafe {
-            libc::pread(
-                fd,
-                buffer.as_mut_ptr() as *mut libc::c_void,
-                buffer.len(),
-                offset as libc::off_t,
-            )
-        };
-
-        if result < 0 {
-            return Err(TransferError::Io(std::io::Error::last_os_error()));
-        }
-
-        Ok(result as usize)
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
     }
-
-    #[cfg(not(unix))]
-    {
-        let mut file_mut = File::try_clone(file)?;
-        file_mut.seek(SeekFrom::Start(offset))?;
-        let bytes_read = file_mut.read(buffer)?;
-        Ok(bytes_read)
-    }
+    let existed = path.exists();
+    let file = opts.open(path)?;
+    file.set_len(size)?;
+    Ok((file, existed))
 }
 
-/// Aligns a buffer size for O_DIRECT I/O.
-///
-/// O_DIRECT requires buffer sizes to be aligned to the disk block size.
-/// This function rounds up the requested size to the nearest block boundary.
-///
-/// # Arguments
-///
-/// * `size` - Requested buffer size
-///
-/// # Returns
-///
-/// Returns the aligned buffer size.
-#[cfg(target_os = "linux")]
-pub fn align_buffer_size(size: usize) -> usize {
-    size.div_ceil(DISK_BLOCK_SIZE) * DISK_BLOCK_SIZE
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn align_buffer_size(size: usize) -> usize {
-    size
-}
-
-/// Aligns an offset for O_DIRECT I/O.
-///
-/// O_DIRECT requires file offsets to be aligned to the disk block size.
-/// This function rounds down the offset to the nearest block boundary.
-///
-/// # Arguments
-///
-/// * `offset` - Requested file offset
-///
-/// # Returns
-///
-/// Returns the aligned offset and the remainder (how much to skip in the buffer).
-#[cfg(target_os = "linux")]
-pub fn align_offset(offset: u64) -> (u64, usize) {
-    let remainder = (offset % DISK_BLOCK_SIZE as u64) as usize;
-    let aligned = offset - remainder as u64;
-    (aligned, remainder)
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn align_offset(offset: u64) -> (u64, usize) {
-    (offset, 0)
+/// Run blocking file work off the async threads.
+pub async fn blocking<T, F>(f: F) -> Result<T, crate::TransferError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, crate::TransferError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f).await.map_err(|e| crate::TransferError::Io(io::Error::other(e)))?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-    use tempfile::NamedTempFile;
 
     #[test]
-    #[cfg(target_os = "linux")]
-    fn test_align_buffer_size() {
-        assert_eq!(align_buffer_size(100), 4096);
-        assert_eq!(align_buffer_size(4096), 4096);
-        assert_eq!(align_buffer_size(4097), 8192);
-        assert_eq!(align_buffer_size(8192), 8192);
-    }
-
-    #[test]
-    #[cfg(not(target_os = "linux"))]
-    fn test_align_buffer_size() {
-        // On non-Linux, align_buffer_size is a no-op
-        assert_eq!(align_buffer_size(100), 100);
-        assert_eq!(align_buffer_size(4096), 4096);
-        assert_eq!(align_buffer_size(4097), 4097);
-        assert_eq!(align_buffer_size(8192), 8192);
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn test_align_offset() {
-        let (aligned, remainder) = align_offset(0);
-        assert_eq!(aligned, 0);
-        assert_eq!(remainder, 0);
-
-        let (aligned, remainder) = align_offset(100);
-        assert_eq!(aligned, 0);
-        assert_eq!(remainder, 100);
-
-        let (aligned, remainder) = align_offset(4096);
-        assert_eq!(aligned, 4096);
-        assert_eq!(remainder, 0);
-
-        let (aligned, remainder) = align_offset(4097);
-        assert_eq!(aligned, 4096);
-        assert_eq!(remainder, 1);
-    }
-
-    #[test]
-    #[cfg(not(target_os = "linux"))]
-    fn test_align_offset() {
-        // On non-Linux, align_offset is a no-op
-        let (aligned, remainder) = align_offset(0);
-        assert_eq!(aligned, 0);
-        assert_eq!(remainder, 0);
-
-        let (aligned, remainder) = align_offset(100);
-        assert_eq!(aligned, 100);
-        assert_eq!(remainder, 0);
-
-        let (aligned, remainder) = align_offset(4096);
-        assert_eq!(aligned, 4096);
-        assert_eq!(remainder, 0);
-
-        let (aligned, remainder) = align_offset(4097);
-        assert_eq!(aligned, 4097);
-        assert_eq!(remainder, 0);
-    }
-
-    #[test]
-    fn test_read_at() {
-        let mut temp_file = NamedTempFile::new().unwrap();
-        let test_data = b"Hello, World! This is a test file.";
-        temp_file.write_all(test_data).unwrap();
-        temp_file.flush().unwrap();
-
-        let file = temp_file.reopen().unwrap();
-        let mut buffer = vec![0u8; 13];
-
-        let bytes_read = read_at(&file, &mut buffer, 0).unwrap();
-        assert_eq!(bytes_read, 13);
-        assert_eq!(&buffer[..bytes_read], b"Hello, World!");
-
-        // Read from offset 7, but only read what's available
-        let bytes_read = read_at(&file, &mut buffer, 7).unwrap();
-        // File is 35 bytes, so reading from offset 7 gives us 28 bytes max
-        // But buffer is only 13 bytes, so we get 13 bytes
-        assert_eq!(bytes_read, 13);
-        assert_eq!(&buffer[..bytes_read], b"World! This i");
-    }
-
-    #[test]
-    fn test_open_file_optimized_small() {
-        let mut temp_file = NamedTempFile::new().unwrap();
-        temp_file.write_all(b"small file").unwrap();
-        temp_file.flush().unwrap();
-
-        let path = temp_file.path();
-        let file = open_file_optimized(path, 10).unwrap();
-        assert!(file.metadata().is_ok());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_open_file_optimized_large() {
-        let mut temp_file = NamedTempFile::new().unwrap();
-        // Write enough data to trigger O_DIRECT
-        let data = vec![0u8; 1024 * 1024]; // 1MB
-        for _ in 0..200 {
-            temp_file.write_all(&data).unwrap();
-        }
-        temp_file.flush().unwrap();
-
-        let path = temp_file.path();
-        let file_size = temp_file.as_file().metadata().unwrap().len();
-        let file = open_file_optimized(path, file_size).unwrap();
-        assert!(file.metadata().is_ok());
+    fn positional_io_and_no_truncate() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("f");
+        let (f, existed) = open_part(&p, 10).unwrap();
+        assert!(!existed);
+        write_all_at(&f, b"abc", 4).unwrap();
+        drop(f);
+        let (f, existed) = open_part(&p, 10).unwrap();
+        assert!(existed);
+        let mut b = [0; 3];
+        read_exact_at(&f, &mut b, 4).unwrap();
+        assert_eq!(&b, b"abc");
+        assert!(read_exact_at(&f, &mut b, 9).is_err());
     }
 }
-

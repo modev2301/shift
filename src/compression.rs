@@ -1,77 +1,42 @@
-//! Compression support using LZ4.
-//!
-//! Provides compression and decompression for file transfers, with automatic
-//! detection of compressible data.
+//! LZ4 chunk compression.
 
 use crate::error::TransferError;
-use lz4::Decoder;
-use lz4::EncoderBuilder;
+use std::io::{Read, Write};
 
-/// Compress data using LZ4.
-///
-/// # Arguments
-///
-/// * `data` - The data to compress
-///
-/// # Returns
-///
-/// Returns the compressed data, or an error if compression fails.
+/// Chunks smaller than this are never worth compressing.
+const MIN_COMPRESS_LEN: usize = 1024;
+
+fn err(e: impl std::fmt::Display) -> TransferError {
+    TransferError::CompressionError(e.to_string())
+}
+
 pub fn compress(data: &[u8]) -> Result<Vec<u8>, TransferError> {
-    let mut encoder = EncoderBuilder::new()
-        .build(Vec::new())
-        .map_err(|e| TransferError::ProtocolError(format!("Failed to create LZ4 encoder: {}", e)))?;
-    
-    std::io::Write::write_all(&mut encoder, data)
-        .map_err(|e| TransferError::ProtocolError(format!("Failed to compress data: {}", e)))?;
-    
-    let (compressed, result) = encoder.finish();
-    result.map_err(|e| TransferError::ProtocolError(format!("LZ4 compression error: {}", e)))?;
-    
-    Ok(compressed)
+    let mut encoder = lz4::EncoderBuilder::new().level(1).build(Vec::new()).map_err(err)?;
+    encoder.write_all(data).map_err(err)?;
+    let (out, result) = encoder.finish();
+    result.map_err(err)?;
+    Ok(out)
 }
 
-/// Decompress data using LZ4.
-///
-/// # Arguments
-///
-/// * `compressed` - The compressed data
-/// * `original_size` - Expected size of decompressed data (hint for allocation)
-///
-/// # Returns
-///
-/// Returns the decompressed data, or an error if decompression fails.
-pub fn decompress(compressed: &[u8], original_size: usize) -> Result<Vec<u8>, TransferError> {
-    let mut decoder = Decoder::new(compressed)
-        .map_err(|e| TransferError::ProtocolError(format!("Failed to create LZ4 decoder: {}", e)))?;
-    
-    let mut decompressed = Vec::with_capacity(original_size);
-    std::io::copy(&mut decoder, &mut decompressed)
-        .map_err(|e| TransferError::ProtocolError(format!("Failed to decompress data: {}", e)))?;
-    
-    Ok(decompressed)
+/// Compress once, returning the output only if it saves at least 10%.
+pub fn compress_if_worthwhile(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < MIN_COMPRESS_LEN {
+        return None;
+    }
+    compress(data).ok().filter(|c| c.len() < data.len() / 10 * 9)
 }
 
-/// Check if data is compressible (heuristic: if compression saves >10%).
-///
-/// # Arguments
-///
-/// * `data` - The data to check
-///
-/// # Returns
-///
-/// Returns `true` if the data should be compressed (saves at least 10%).
-pub fn should_compress(data: &[u8]) -> bool {
-    if data.len() < 1024 {
-        return false; // Too small to benefit
+/// Decompress into `out`, failing if the result would exceed `max_size` bytes.
+pub fn decompress_into(compressed: &[u8], max_size: usize, out: &mut Vec<u8>) -> Result<(), TransferError> {
+    out.clear();
+    let decoder = lz4::Decoder::new(compressed).map_err(err)?;
+    decoder.take(max_size as u64 + 1).read_to_end(out).map_err(err)?;
+    if out.len() > max_size {
+        return Err(TransferError::CompressionError(format!(
+            "decompressed data exceeds declared size of {max_size} bytes"
+        )));
     }
-    
-    match compress(data) {
-        Ok(compressed) => {
-            let ratio = compressed.len() as f64 / data.len() as f64;
-            ratio < 0.9 // Only compress if we save at least 10%
-        }
-        Err(_) => false,
-    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -79,24 +44,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_compress_decompress() {
-        // Use repetitive data that compresses well
-        let data = vec![0u8; 2048];
-        let compressed = compress(&data).unwrap();
-        assert!(compressed.len() < data.len());
-        
-        let decompressed = decompress(&compressed, data.len()).unwrap();
-        assert_eq!(decompressed, data);
+    fn roundtrip() {
+        let data = b"shift ".repeat(1000);
+        let c = compress_if_worthwhile(&data).unwrap();
+        let mut out = Vec::new();
+        decompress_into(&c, data.len(), &mut out).unwrap();
+        assert_eq!(out, data);
     }
 
     #[test]
-    fn test_should_compress() {
-        // Compressible data (repetitive)
-        let compressible = vec![0u8; 2048];
-        assert!(should_compress(&compressible));
-        
-        // Small data (shouldn't compress)
-        let small = vec![0u8; 100];
-        assert!(!should_compress(&small));
+    fn skips_small_and_incompressible() {
+        assert!(compress_if_worthwhile(&[0; 100]).is_none());
+        let noise = crate::auth::random_bytes::<4096>().unwrap();
+        assert!(compress_if_worthwhile(&noise).is_none());
+    }
+
+    #[test]
+    fn bomb_is_stopped_at_the_limit() {
+        let bomb = compress(&vec![0u8; 64 << 20]).unwrap();
+        let mut out = Vec::new();
+        assert!(decompress_into(&bomb, 4096, &mut out).is_err());
+        assert!(out.capacity() < 1 << 20, "must not inflate the whole bomb");
     }
 }

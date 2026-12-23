@@ -1,361 +1,207 @@
-//! Configuration management for Shift.
+//! `config.toml`.
 //!
-//! This module handles loading, saving, and managing configuration for both
-//! the server and client components. Configuration is stored in TOML format
-//! and includes settings for performance, security, and transfer behavior.
+//! Every field here is honoured. Unknown keys are reported rather than silently ignored, so a
+//! misspelled security setting does not go unnoticed.
 
 use crate::error::TransferError;
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::PathBuf;
+use std::path::Path;
 
-// Performance tuning constants
-// Default chunk size balances protocol overhead and memory usage.
-// Larger chunks reduce protocol overhead but increase memory requirements.
-pub const BASE_CHUNK_SIZE: usize = 1024 * 1024; // 1MB
-pub const DEFAULT_PARALLEL_STREAMS: usize = 16;
-/// Max streams the server will accept per transfer (capability negotiation). Client --streams up to this is honored.
-pub const MAX_SERVER_STREAMS: usize = 256;
-pub const MEMORY_POOL_SIZE: usize = 2000;
-pub const SIMD_CHUNK_SIZE: usize = 1024 * 1024; // 1MB for SIMD operations
-pub const ZERO_COPY_ENABLED: bool = true;
+pub const DEFAULT_PORT: u16 = 8080;
+/// Data streams a single transfer may use.
+pub const MAX_STREAMS: usize = 256;
+pub const TOKEN_ENV: &str = "SHIFT_AUTH_TOKEN";
 
-// Network constants
-pub const DEFAULT_TIMEOUT_SECONDS: u64 = 30;
-pub const MAX_RETRY_ATTEMPTS: u32 = 3;
-pub const RETRY_DELAY_MS: u64 = 1000;
-pub const CONNECTION_POOL_SIZE: usize = 100;
-
-// Security constants
-pub const DEFAULT_AUTH_TOKEN: &str = "shift_default_token";
-
-// Compression constants
-pub const COMPRESSION_THRESHOLD: usize = 1024; // Only compress chunks larger than 1KB
-pub const LZ4_COMPRESSION_LEVEL: u32 = 1; // Fast compression
-pub const ZSTD_COMPRESSION_LEVEL: i32 = 3; // Balanced compression
-
-// Monitoring constants
-pub const METRICS_ENABLED: bool = true;
-pub const PROGRESS_BAR_ENABLED: bool = true;
-pub const DETAILED_LOGGING: bool = true;
-
-/// Main configuration structure containing all subsystem configurations.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[derive(Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Config {
-    /// Server-specific configuration (optional, only needed on server).
-    #[serde(default)]
     pub server: ServerConfig,
-    /// Client-specific configuration (optional, only needed on client).
-    #[serde(default)]
     pub client: ClientConfig,
-    /// Security and authentication configuration.
-    #[serde(default)]
     pub security: SecurityConfig,
-    /// Performance tuning and optimization configuration.
-    #[serde(default)]
-    pub performance: PerformanceConfig,
 }
 
-/// Configuration for the transfer server.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ServerConfig {
+    /// IP address to listen on. `::` accepts IPv4 as well.
     pub address: String,
     pub port: u16,
+    /// Pushed files land here, and only files below here can be pulled.
     pub output_directory: String,
+    /// Concurrent client sessions, over all addresses.
     pub max_clients: usize,
-    /// Parallel streams (auto-calculated if not specified)
-    pub parallel_streams: Option<usize>,
-    /// Buffer size (auto-calculated if not specified)
-    pub buffer_size: Option<usize>,
-    /// Socket send buffer size (auto-calculated if not specified)
-    pub socket_send_buffer_size: Option<usize>,
-    /// Socket receive buffer size (auto-calculated if not specified)
-    pub socket_recv_buffer_size: Option<usize>,
+    /// Allow compression of files served to pulling clients.
     pub enable_compression: bool,
+    /// Largest file accepted, in bytes.
     pub max_file_size: Option<u64>,
+    /// File extensions accepted for push, e.g. `["bin", "tar"]`. Unset, or containing `"*"`: all.
     pub allowed_extensions: Option<Vec<String>>,
-}
-
-/// Configuration for the transfer client.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ClientConfig {
-    pub server_address: String,
-    pub server_port: u16,
-    /// Parallel streams (auto-calculated based on file size if not specified)
-    pub parallel_streams: Option<usize>,
-    /// Buffer size (auto-calculated if not specified)
     pub buffer_size: Option<usize>,
-    /// Socket send buffer size (auto-calculated if not specified)
     pub socket_send_buffer_size: Option<usize>,
-    /// Socket receive buffer size (auto-calculated if not specified)
     pub socket_recv_buffer_size: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClientConfig {
     pub enable_compression: bool,
+    /// Same as `--streams`.
+    pub parallel_streams: Option<usize>,
+    /// Bytes per data frame (64 KiB to 8 MiB).
+    pub buffer_size: Option<usize>,
+    /// Leave socket buffers unset to keep kernel autotuning, which is usually faster.
+    pub socket_send_buffer_size: Option<usize>,
+    pub socket_recv_buffer_size: Option<usize>,
 }
 
-/// Security and authentication configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SecurityConfig {
+    /// Shared secret. `SHIFT_AUTH_TOKEN` in the environment takes precedence.
     pub auth_token: String,
-    pub max_connections_per_ip: Option<usize>,
+    /// Concurrent sessions per client address. A transfer's data streams are not counted.
+    pub max_connections_per_ip: usize,
 }
-
-/// Performance tuning and optimization configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PerformanceConfig {
-    pub simd_enabled: bool,
-    pub zero_copy_enabled: bool,
-    pub memory_pool_size: usize,
-    pub connection_pool_size: usize,
-    pub compression_level: u32,
-    pub metrics_enabled: bool,
-}
-
-impl Config {
-    /// Loads configuration from a file, or creates a new default configuration
-    /// if the file doesn't exist.
-    ///
-    /// # Arguments
-    ///
-    /// * `path` - Path to the configuration file (TOML format)
-    ///
-    /// # Returns
-    ///
-    /// Returns the loaded or newly created configuration, or an error if
-    /// the file exists but cannot be read or parsed.
-    pub fn load_or_create(path: &PathBuf) -> Result<Self, TransferError> {
-        if path.exists() {
-            let content = fs::read_to_string(path).map_err(TransferError::Io)?;
-            toml::from_str(&content).map_err(TransferError::TomlDeserialization)
-        } else {
-            let config = Self::default();
-            config.save(path)?;
-            Ok(config)
-        }
-    }
-
-    /// Saves the configuration to a file in TOML format.
-    ///
-    /// # Arguments
-    ///
-    /// * `path` - Path where the configuration should be saved
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if serialization fails or the file cannot be written.
-    pub fn save(&self, path: &PathBuf) -> Result<(), TransferError> {
-        let content =
-            toml::to_string_pretty(self).map_err(TransferError::TomlSerialization)?;
-        fs::write(path, content).map_err(TransferError::Io)?;
-        Ok(())
-    }
-}
-
 
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            address: "0.0.0.0".to_string(),
-            port: 8080,
-            output_directory: "./downloads".to_string(),
+            address: "::".into(),
+            port: DEFAULT_PORT,
+            output_directory: "./downloads".into(),
             max_clients: 100,
-            parallel_streams: None, // Auto-calculated
-            buffer_size: None, // Auto-calculated
-            socket_send_buffer_size: None, // Auto-calculated
-            socket_recv_buffer_size: None, // Auto-calculated
             enable_compression: false,
             max_file_size: None,
-            allowed_extensions: Some(vec!["*".to_string()]),
-        }
-    }
-}
-
-impl Default for ClientConfig {
-    fn default() -> Self {
-        Self {
-            server_address: "127.0.0.1".to_string(),
-            server_port: 8080,
-            parallel_streams: None, // Auto-calculated based on file size
-            buffer_size: None, // Auto-calculated
-            socket_send_buffer_size: None, // Auto-calculated
-            socket_recv_buffer_size: None, // Auto-calculated
-            enable_compression: false,
+            allowed_extensions: None,
+            buffer_size: None,
+            socket_send_buffer_size: None,
+            socket_recv_buffer_size: None,
         }
     }
 }
 
 impl Default for SecurityConfig {
     fn default() -> Self {
-        Self {
-            auth_token: DEFAULT_AUTH_TOKEN.to_string(),
-            max_connections_per_ip: Some(10),
-        }
+        Self { auth_token: String::new(), max_connections_per_ip: 10 }
     }
 }
 
-impl Default for PerformanceConfig {
-    fn default() -> Self {
-        Self {
-            simd_enabled: true,
-            zero_copy_enabled: ZERO_COPY_ENABLED,
-            memory_pool_size: MEMORY_POOL_SIZE,
-            connection_pool_size: CONNECTION_POOL_SIZE,
-            compression_level: LZ4_COMPRESSION_LEVEL,
-            metrics_enabled: METRICS_ENABLED,
+impl Config {
+    /// Load `path`, or return defaults if it does not exist.
+    pub fn load(path: &Path) -> Result<Self, TransferError> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::parse(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e.into()),
         }
     }
+
+    /// Like [`load`](Self::load), but a missing file is created with a fresh random token.
+    /// Returns whether it was created.
+    pub fn load_or_create(path: &Path) -> Result<(Self, bool), TransferError> {
+        if path.exists() {
+            return Ok((Self::load(path)?, false));
+        }
+        let mut config = Self::default();
+        config.security.auth_token = crate::auth::generate_token()?;
+        crate::utils::write_private(path, toml::to_string_pretty(&config)?.as_bytes())?;
+        Ok((config, true))
+    }
+
+    pub fn parse(text: &str) -> Result<Self, TransferError> {
+        for key in unknown_keys(&toml::from_str(text)?) {
+            tracing::warn!("config: ignoring unknown or removed setting `{key}`");
+        }
+        Ok(toml::from_str(text)?)
+    }
+
+    /// Token from the environment, else from the file.
+    pub fn auth_token(&self) -> String {
+        std::env::var(TOKEN_ENV).ok().filter(|t| !t.is_empty()).unwrap_or_else(|| self.security.auth_token.clone())
+    }
+}
+
+fn unknown_keys(table: &toml::Table) -> Vec<String> {
+    const SOCKET: [&str; 3] = ["buffer_size", "socket_send_buffer_size", "socket_recv_buffer_size"];
+    let known = |section: &str| -> Option<&[&str]> {
+        Some(match section {
+            "server" => &[
+                "address",
+                "port",
+                "output_directory",
+                "max_clients",
+                "enable_compression",
+                "max_file_size",
+                "allowed_extensions",
+            ],
+            "client" => &["enable_compression", "parallel_streams"],
+            "security" => &["auth_token", "max_connections_per_ip"],
+            _ => return None,
+        })
+    };
+    let mut out = Vec::new();
+    for (section, value) in table {
+        match (known(section), value.as_table()) {
+            (Some(keys), Some(t)) => out.extend(
+                t.keys()
+                    .filter(|k| !keys.contains(&k.as_str()) && (section == "security" || !SOCKET.contains(&k.as_str())))
+                    .map(|k| format!("{section}.{k}")),
+            ),
+            _ => out.push(section.clone()),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::tempdir;
 
     #[test]
-    fn test_config_default() {
-        let config = Config::default();
-
-        assert_eq!(config.server.address, "0.0.0.0");
-        assert_eq!(config.server.port, 8080);
-        assert_eq!(config.client.server_address, "127.0.0.1");
-        assert_eq!(config.client.server_port, 8080);
-        assert_eq!(config.security.auth_token, DEFAULT_AUTH_TOKEN);
-        assert!(config.performance.simd_enabled);
+    fn sample_config_is_valid_and_has_no_unknown_keys() {
+        let text = include_str!("../config.toml");
+        assert!(unknown_keys(&toml::from_str(text).unwrap()).is_empty());
+        Config::parse(text).unwrap();
     }
 
     #[test]
-    fn test_server_config_default() {
-        let config = ServerConfig::default();
-
-        assert_eq!(config.address, "0.0.0.0");
-        assert_eq!(config.port, 8080);
-        assert_eq!(config.output_directory, "./downloads");
-        assert_eq!(config.max_clients, 100);
-        assert_eq!(config.parallel_streams, None); // Auto-calculated
-        assert_eq!(config.buffer_size, None); // Auto-calculated
-        assert!(!config.enable_compression); // Default: false
+    fn every_field_is_a_known_key() {
+        let mut c = Config::default();
+        c.server.max_file_size = Some(1);
+        c.server.allowed_extensions = Some(vec!["a".into()]);
+        c.server.buffer_size = Some(1);
+        c.server.socket_send_buffer_size = Some(1);
+        c.server.socket_recv_buffer_size = Some(1);
+        c.client = ClientConfig {
+            enable_compression: true,
+            parallel_streams: Some(1),
+            buffer_size: Some(1),
+            socket_send_buffer_size: Some(1),
+            socket_recv_buffer_size: Some(1),
+        };
+        let table = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
+        assert!(unknown_keys(&table).is_empty());
     }
 
     #[test]
-    fn test_client_config_default() {
-        let config = ClientConfig::default();
-
-        assert_eq!(config.server_address, "127.0.0.1");
-        assert_eq!(config.server_port, 8080);
-        assert_eq!(config.parallel_streams, None); // Auto-calculated
-        assert_eq!(config.buffer_size, None); // Auto-calculated
-        assert!(!config.enable_compression); // Default: false
+    fn reports_removed_keys() {
+        let t = toml::from_str("[performance]\nsimd_enabled=true\n[security]\nauth_tokn='x'\n").unwrap();
+        assert_eq!(unknown_keys(&t), ["performance", "security.auth_tokn"]);
     }
 
     #[test]
-    fn test_security_config_default() {
-        let config = SecurityConfig::default();
-
-        assert_eq!(config.auth_token, DEFAULT_AUTH_TOKEN);
-        assert_eq!(config.max_connections_per_ip, Some(10));
-    }
-
-    #[test]
-    fn test_performance_config_default() {
-        let config = PerformanceConfig::default();
-
-        assert!(config.simd_enabled);
-        assert!(config.zero_copy_enabled);
-        assert_eq!(config.memory_pool_size, MEMORY_POOL_SIZE);
-        assert_eq!(config.connection_pool_size, CONNECTION_POOL_SIZE);
-        assert_eq!(config.compression_level, LZ4_COMPRESSION_LEVEL);
-        assert!(config.metrics_enabled);
-    }
-
-    #[test]
-    fn test_config_serialization() {
-        let config = Config::default();
-        let serialized = toml::to_string(&config).unwrap();
-        let deserialized: Config = toml::from_str(&serialized).unwrap();
-
-        assert_eq!(config.server.address, deserialized.server.address);
-        assert_eq!(config.server.port, deserialized.server.port);
-        assert_eq!(
-            config.client.server_address,
-            deserialized.client.server_address
-        );
-        assert_eq!(config.client.server_port, deserialized.client.server_port);
-    }
-
-    #[test]
-    fn test_config_save_and_load() {
-        let temp_dir = tempdir().unwrap();
-        let config_path = temp_dir.path().join("test_config.toml");
-
-        let original_config = Config::default();
-        original_config.save(&config_path).unwrap();
-
-        let loaded_config = Config::load_or_create(&config_path).unwrap();
-
-        assert_eq!(original_config.server.address, loaded_config.server.address);
-        assert_eq!(original_config.server.port, loaded_config.server.port);
-        assert_eq!(
-            original_config.client.server_address,
-            loaded_config.client.server_address
-        );
-        assert_eq!(
-            original_config.client.server_port,
-            loaded_config.client.server_port
-        );
-    }
-
-    #[test]
-    fn test_config_create_new() {
-        let temp_dir = tempdir().unwrap();
-        let config_path = temp_dir.path().join("new_config.toml");
-
-        // Should create new config file
-        let config = Config::load_or_create(&config_path).unwrap();
-
-        assert!(config_path.exists());
-        assert_eq!(config.server.address, "0.0.0.0");
-        assert_eq!(config.server.port, 8080);
-    }
-
-    #[test]
-    // The bool constants below are intentionally pinned to their expected values;
-    // clippy flags them as constant-valued, but the assertions guard against
-    // accidental flips of the defaults.
-    #[allow(clippy::assertions_on_constants)]
-    fn test_constants() {
-        assert_eq!(BASE_CHUNK_SIZE, 1024 * 1024); // 1MB
-        assert_eq!(DEFAULT_PARALLEL_STREAMS, 16);
-        assert_eq!(MEMORY_POOL_SIZE, 2000);
-        assert_eq!(SIMD_CHUNK_SIZE, 1024 * 1024);
-        assert!(ZERO_COPY_ENABLED);
-        assert_eq!(DEFAULT_TIMEOUT_SECONDS, 30);
-        assert_eq!(MAX_RETRY_ATTEMPTS, 3);
-        assert_eq!(RETRY_DELAY_MS, 1000);
-        assert_eq!(CONNECTION_POOL_SIZE, 100);
-        assert_eq!(DEFAULT_AUTH_TOKEN, "shift_default_token");
-        assert_eq!(COMPRESSION_THRESHOLD, 1024);
-        assert_eq!(LZ4_COMPRESSION_LEVEL, 1);
-        assert_eq!(ZSTD_COMPRESSION_LEVEL, 3);
-        assert!(METRICS_ENABLED);
-        assert!(PROGRESS_BAR_ENABLED);
-        assert!(DETAILED_LOGGING);
-    }
-
-    #[test]
-    fn test_custom_config() {
-        let mut config = Config::default();
-        config.server.address = "0.0.0.0".to_string();
-        config.server.port = 9000;
-        config.client.server_address = "192.168.1.100".to_string();
-        config.client.server_port = 9000;
-        config.security.auth_token = "custom_token".to_string();
-        config.performance.simd_enabled = false;
-
-        assert_eq!(config.server.address, "0.0.0.0");
-        assert_eq!(config.server.port, 9000);
-        assert_eq!(config.client.server_address, "192.168.1.100");
-        assert_eq!(config.client.server_port, 9000);
-        assert_eq!(config.security.auth_token, "custom_token");
-        assert!(!config.performance.simd_enabled);
+    fn creates_private_file_with_random_token() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        let (a, created) = Config::load_or_create(&p).unwrap();
+        assert!(created && a.security.auth_token.len() >= 32);
+        let (b, created) = Config::load_or_create(&p).unwrap();
+        assert!(!created);
+        assert_eq!(a.security.auth_token, b.security.auth_token);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        }
     }
 }

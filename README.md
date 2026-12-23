@@ -1,187 +1,134 @@
 # Shift
 
+[![CI](https://github.com/modev2301/shift/actions/workflows/ci.yml/badge.svg)](https://github.com/modev2301/shift/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Rust](https://img.shields.io/badge/rust-1.70%2B-orange.svg)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org/)
 
-Shift is a high-performance file transfer system for reliable, efficient data movement over TCP and QUIC. Built with Rust, it uses parallel streams, adaptive stream scaling, and BLAKE3 integrity checks. Cross-platform: Linux, macOS, and Windows.
+Shift copies files to and from a server over parallel TCP, TLS or QUIC streams. Transfers are
+authenticated, resumable, and verified end to end with BLAKE3. It runs on Linux, macOS and Windows.
 
-## Features
+- **One port.** Everything, including parallel streams and concurrent transfers, uses a single
+  port number (TCP, and UDP for QUIC).
+- **Authenticated.** By a shared token that is never sent over the network, or by mutual TLS.
+- **Resumable.** An interrupted upload or download continues where it stopped, after re-verifying
+  the data already there.
+- **Verified.** Files appear under their final name only after their hash has been checked.
+- **Incremental.** Files the server already has are skipped.
 
-- **Push and pull** — Upload (`shift file host:/path/`) or download (`shift host:/path/file ./`), SCP-style. Pull runs over TCP.
-- **Dual transport** — QUIC (default) with TCP fallback; force TCP with `--tcp`. Same protocol on both.
-- **Adaptive streams** — RTT probe caps streams on high-latency (WAN) to avoid stalls; scale-up and requeue on low RTT. No manual `--streams` needed for typical use.
-- **Parallel connections** — Multiple streams per transfer; finer range granularity (max_streams×4) for load balance and resume.
-- **End-to-end integrity** — BLAKE3 of bytes sent; server verifies and replies HASH_OK or HASH_MISMATCH (client keeps checkpoint on mismatch).
-- **Resume with per-range verification** — SQLite checkpoint (WAL) stores completed ranges and per-range BLAKE3; server re-verifies before accepting data.
-- **Skip unchanged (default)** — Sender sends CHECK_HASH; server replies HAVE_HASH (skip) or NEED_FILE. Use `--force` to transfer anyway. Server persists hashes in `~/.shift/server_cache.db`.
-- **`--stats` / `--json`** — Per-file transfer report (throughput, streams, RTT, ranges); JSON for scripting/benchmarks.
-- **Capability negotiation** — Client and server negotiate compression, encryption, streams, RTT probe, FEC.
-- **LZ4 compression** — Optional; auto-disabled for already-compressed types (zip, gz, mp4, jpg, etc.).
-- **AES-256-GCM encryption** — Optional authenticated encryption.
-- **TCP mutual TLS** — `--tls` with cert dir; build with `--features tls`.
-- **FEC (RaptorQ)** — Optional; build with `--features fec`. Auto-triggers on loss signals (stall, sudden throughput drop, QUIC loss); see `docs/ADAPTIVE_STREAMS.md`.
-- **Configurable** — Buffer sizes, stream count, timeouts, socket options via TOML.
+Version 0.2 is not compatible with 0.1; upgrade servers and clients together.
 
-## Not yet implemented
-
-- **Block-level deduplication (rsync-style)** — Not implemented; deferred until there is a clear use case. Whole-file skip-unchanged is supported via `--update`.
-- **io_uring end-to-end** — Scaffolding only (`--features iouring`); transfer path still uses standard reads. Revisit if disk is proven bottleneck.
-- **Pull over TLS or QUIC** — Pull (download) runs over plain TCP; push supports `--tls` and QUIC.
-
-## Quick Start
-
-### Installation
+## Quick start
 
 ```bash
-cargo build --release
+cargo build --release   # target/release/shift
 ```
 
-Binary: `target/release/shift`. TCP and QUIC are both built-in.
-
-**Server:** A single `server` command listens for **both** TCP and QUIC on the configured port (TCP on the base port + data ports; QUIC on the same port over UDP).
+On the server, the first start creates `config.toml` with a random `auth_token`. Open port 8080,
+for UDP as well if you want QUIC.
 
 ```bash
-./target/release/shift server               # serves TCP + QUIC
-./target/release/shift server --config my.toml
+shift server
 ```
 
-**Client:** Probes TCP and QUIC and picks the faster (preferring QUIC when it is within ~10% of TCP). Use `--tcp` to force TCP. Pull (download) always uses TCP.
+On the client, supply the same token and copy files:
 
 ```bash
-# Upload (push)
-./target/release/shift ./file user@host:8080:/
-./target/release/shift --tcp ./file user@host:8080:/
-
-# Download (pull): remote source, local destination. Runs over TCP.
-./target/release/shift user@host:8080:/remote/file.bin ./local_dir/
+export SHIFT_AUTH_TOKEN=<token from the server's config.toml>
+shift backup.tar server.example.com:/backups/
+shift server.example.com:/backups/backup.tar ./
 ```
 
-When the destination ends with `/` (or is an existing directory) the remote file
-name is used; otherwise the destination is the exact target path.
-
-**TCP server ports:** The server listens on the base port (e.g. 8080) for metadata and on **base_port+1, base_port+2, …** for data streams. Open that range in your firewall (e.g. **8080–8096** for 16 streams). If you can only open a few ports, use **`--streams 4`** so only 5 ports (8080–8084) are needed:
+**This default mode is authenticated but not encrypted.** The simplest way to encrypt is to pin the
+certificate fingerprint that the server prints when it starts:
 
 ```bash
-./target/release/shift --tcp --streams 4 ./file.bin user@host:8080:/
+shift --pin 3f1c...e9 backup.tar server.example.com:/backups/
 ```
 
-### Usage
-
-**Transfer files (SCP-like):**
+For certificates on both sides, generate a set and give clients `ca.pem`, `client.pem` and
+`client-key.pem`. No token is needed then, and the server refuses anyone without a certificate.
 
 ```bash
-# Single file
-./target/release/shift file.txt user@host:/path/
-
-# Multiple files
-./target/release/shift file1.txt file2.txt host:/backup/
-
-# Recursive directory
-./target/release/shift -r ./local_dir/ user@host:/remote/path/
-
-# Skip unchanged is default; use --force to transfer anyway
-./target/release/shift ./backup.tar host:/backup/
-./target/release/shift --force ./backup.tar host:/backup/
-
-# Force TCP, print stats, JSON output
-./target/release/shift --tcp --stats file.bin host:/
-./target/release/shift --tcp --json file.bin host:/
-
-# Download a file from the server (pull)
-./target/release/shift host:8080:/backup/data.bin ./
+shift tls-keygen ./tls-certs --san server.example.com --san 203.0.113.7
+shift server --tls
+shift --tls backup.tar server.example.com:/backups/
 ```
 
-**Flags:**
+See [SECURITY.md](SECURITY.md) for what each mode does and does not protect against.
 
-| Flag | Description |
-|------|-------------|
-| `-u`, `--update` | Skip unchanged files (default: on). Server cache: `~/.shift/server_cache.db`. |
-| `--force` | Transfer even if file is unchanged on receiver. |
-| `--stats` | Print per-file transfer stats (throughput, streams, RTT, ranges). |
-| `--json` | Print per-file report as JSON (for scripting/benchmarks). |
-| `--tcp` | Force TCP (no QUIC probe). |
-| `--streams N` | Use N parallel streams (default: auto). Use 4 when only 5 server ports (8080–8084) are open. |
-| `--tls` | Use mutual TLS for TCP (requires `--features tls` and cert dir). |
-| `-r`, `--recursive` | Recursive directory transfer. |
+## Usage
+
+```
+shift [OPTIONS] SOURCE... HOST[:PORT]:/PATH     upload
+shift [OPTIONS] HOST[:PORT]:/PATH DEST          download one file
+```
+
+- Remote paths are relative to the server's `output_directory`; `/` is that directory. Nothing
+  outside can be reached.
+- `shift a.bin host:/x` creates the file `x`; `shift a.bin host:/x/` creates `x/a.bin`.
+- `shift -r dir host:/` creates `dir/...`; `shift -r dir/ host:/` copies the contents, as with rsync.
+- IPv6 addresses need brackets: `[2001:db8::1]:8080:/file`.
+- A `user@` prefix is accepted and ignored.
+- The exit status is 0 only if every file was transferred or skipped as unchanged.
+
+| Option | |
+|---|---|
+| `-r`, `--recursive` | Send directories |
+| `--force` | Send files even if the server already has them |
+| `--streams N` | Fix the number of parallel streams (default: automatic) |
+| `--stats`, `--json` | Statistics for each file, as text on stderr or JSON on stdout |
+| `--pin FINGERPRINT` | Encrypt; accept only this server certificate |
+| `--tls`, `--tls-dir DIR` | Mutual TLS, with certificates from `DIR` (default `$TLS_CERT_DIR` or `./tls-certs`) |
+| `--insecure` | Encrypt without verifying the certificate. For testing |
+| `--tcp` | Use TLS over TCP rather than trying QUIC first. Faster on fast networks |
+| `-c`, `--config FILE` | Configuration file (default `./config.toml`) |
+
+QUIC is used only in the encrypted modes. If UDP is blocked, shift falls back to TLS over TCP with
+the same verification.
 
 ## Configuration
 
-Create `config.toml` in the working directory (auto-created with defaults on first run if missing). Stream counts, buffer sizes, and socket buffers are auto-calculated from file size when not set. Example:
+[`config.toml`](config.toml) lists every setting with its default. Unknown keys cause a warning.
+`SHIFT_AUTH_TOKEN` overrides the token in the file.
 
-```toml
-[server]
-address = "0.0.0.0"
-port = 8080
-output_directory = "./downloads"
-max_clients = 100
-enable_compression = false
-# Optional overrides (auto-calculated if omitted):
-# parallel_streams = 16
-# buffer_size = 16777216
-# socket_send_buffer_size = 16777216
-# socket_recv_buffer_size = 16777216
-# max_file_size = 0
-# allowed_extensions = ["bin", "tar"]
+The server refuses to start without a token (unless it uses `--tls`), or with the
+`shift_default_token` of older sample configurations. `--allow-default-token` permits the latter for
+local development.
 
-[client]
-server_address = "127.0.0.1"
-server_port = 8080
-enable_compression = false
-# Optional overrides (auto-calculated if omitted):
-# parallel_streams = 16
-# buffer_size = 16777216
-# socket_send_buffer_size = 16777216
-# socket_recv_buffer_size = 16777216
+## Performance
 
-[security]
-auth_token = "shift_default_token"
-max_connections_per_ip = 10
+Uploads of random data, median of 3 runs, in MiB/s:
 
-[performance]
-simd_enabled = true
-zero_copy_enabled = true
-memory_pool_size = 2000
-connection_pool_size = 100
-compression_level = 1
-metrics_enabled = true
-```
+| | Loopback, 1 GiB | Emulated WAN, 64 MiB |
+|---|---:|---:|
+| shift (plaintext) | 1068 | 18 |
+| shift, TLS over TCP | 1033 | 17 |
+| shift, QUIC | 380 | 17 |
+| scp | 495 | 2 |
+| rsync over ssh | 521 | 2 |
+| rclone over sftp | 313 | 2 |
 
-## Architecture
+The WAN has a 40 ms round trip, 0.1% packet loss and 200 Mbit/s, with TCP CUBIC. With TCP BBR the
+others reach 13-14 MiB/s. [docs/BENCHMARKS.md](docs/BENCHMARKS.md) has the commands, CPU and memory
+use, and caveats.
 
-- **Protocol** — Metadata on base port: capability handshake, optional RTT (PING/PONG), then CHECK_HASH (--update) or metadata (filename/size/max_streams); READY; optional per-range hash verification (0x06/0x07); parallel data streams; final BLAKE3 (0x03) and server reply 0x04 (OK) or 0x05 (mismatch). Pull (download) uses PULL_REQUEST (0x12) → PULL_OK (0x13, size + hash) / PULL_NOT_FOUND (0x14), then the same data plane in reverse.
-- **Integrity** — End-to-end whole-file BLAKE3: the receiver's hash of the written file must equal the sender's hash of the source. Per-range BLAKE3 is used for resume verification. See `docs/INTEGRITY_DESIGN.md`.
-- **Resume** — SQLite per transfer (`.shift_checkpoint`), WAL; per-range BLAKE3 stored and verified on reconnect.
-- **Transport** — `Transport` / `StreamOpener` in `src/transport.rs`; TCP and QUIC (quinn) with the same protocol for push. Pull runs over TCP.
-
-## Testing
+## Development
 
 ```bash
 cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+cargo audit
+cargo bench
 ```
 
-Run with all optional features:
+- `tests/transfer.rs`: transfers over every transport, resume, reconnection, limits
+- `tests/security.rs`: authentication, path traversal, malformed input, TLS verification
+- `tests/cli.rs`: the binary, including resuming after the server is killed
 
-```bash
-cargo test --features tls,fec
-```
-
-- **Unit tests** — Config, compression, encryption, resume, integrity, base, utils, FEC.
-- **Integration tests** (`tests/loopback_transfer.rs`) — Real protocol over loopback, serialized so they never contend for data ports:
-  - `test_loopback_tcp_transfer_end_to_end` — in-process push, verifies the received file's BLAKE3.
-  - `test_loopback_tcp_update_skip_unchanged` — `--update` skips an unchanged file.
-  - `test_loopback_detects_corruption` — corrupting the received file forces a re-transfer.
-  - `test_loopback_pull_download` — in-process pull (download) over the reverse data plane.
-  - `test_loopback_pull_via_cli` — full-binary pull via the `shift` CLI.
-  - `test_loopback_via_cli` — full-binary push via the CLI using auto stream selection (128 ranges), which guards the receiver's range-hash backpressure regression.
-
-  The CLI tests build and run the `shift` binary, so run `cargo build --bin shift` first (or `cargo test`, which builds it).
-
-## Docs
-
-- **`docs/ROADMAP.md`** — Done / not done; persistent connection, manifest, transport selection, FEC auto-trigger.
-- **`docs/ADAPTIVE_STREAMS.md`** — Adaptive stream scaling, coordinator, stall detection.
-- **`docs/INTEGRITY_DESIGN.md`** — Hash comparison order and framing.
+[docs/PROTOCOL.md](docs/PROTOCOL.md) describes the protocol, [docs/ROADMAP.md](docs/ROADMAP.md) what
+is missing.
 
 ## License
 
-MIT License
+MIT
