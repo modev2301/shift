@@ -124,6 +124,8 @@ async fn path_traversal_is_rejected_everywhere() {
         std::os::unix::fs::symlink(s.dir.path().join("outside/new"), root.join("dangling")).unwrap();
         paths.extend(["link/secret".into(), "link/new".into(), "filelink".into(), "dangling".into()]);
     }
+    #[cfg(windows)]
+    paths.extend([r"..\outside\secret".into(), r"a\..\..\outside\secret".into(), "C:secret".into(), r"\secret".into()]);
     let before = listing(s.dir.path());
     let hash = *blake3::hash(b"secret").as_bytes();
     let mut c = control(&s).await;
