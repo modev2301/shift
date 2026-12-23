@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 280" role="img" font-size="13" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+<title>Seconds to upload over an emulated WAN; shift is fastest in both cases</title>
+<rect width="880" height="280" fill="#ffffff"/>
+<text x="16" y="28" font-size="16" font-weight="600" fill="#191919">Seconds to upload over a WAN (shorter is better)</text>
+<text x="116" y="66" font-weight="600" fill="#191919">One 64 MiB file</text>
+<path stroke="#e6e6e6" d="M116.0 78V244"/>
+<text x="116.0" y="262" text-anchor="middle" font-size="11" fill="#666666">0</text>
+<path stroke="#e6e6e6" d="M183.5 78V244"/>
+<text x="183.5" y="262" text-anchor="middle" font-size="11" fill="#666666">10</text>
+<path stroke="#e6e6e6" d="M251.0 78V244"/>
+<text x="251.0" y="262" text-anchor="middle" font-size="11" fill="#666666">20</text>
+<path stroke="#e6e6e6" d="M318.5 78V244"/>
+<text x="318.5" y="262" text-anchor="middle" font-size="11" fill="#666666">30</text>
+<path stroke="#e6e6e6" d="M386.0 78V244"/>
+<text x="386.0" y="262" text-anchor="middle" font-size="11" fill="#666666">40</text>
+<text x="108" y="98" text-anchor="end" fill="#191919">shift</text>
+<path fill="#257de0" d="M116 84h20.3a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-20.3z"/>
+<text x="146.3" y="98" fill="#191919" stroke="#ffffff" stroke-width="4" paint-order="stroke">3.6</text>
+<text x="108" y="130" text-anchor="end" fill="#191919">shift, no BBR</text>
+<path fill="#257de0" d="M116 116h73.6a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-73.6z"/>
+<text x="199.6" y="130" fill="#191919" stroke="#ffffff" stroke-width="4" paint-order="stroke">11.5</text>
+<text x="108" y="162" text-anchor="end" fill="#666666">scp</text>
+<path fill="#a8a8a8" d="M116 148h228.9a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-228.9z"/>
+<text x="354.9" y="162" fill="#191919" stroke="#ffffff" stroke-width="4" paint-order="stroke">34.5</text>
+<text x="108" y="194" text-anchor="end" fill="#666666">rclone</text>
+<path fill="#a8a8a8" d="M116 180h249.8a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-249.8z"/>
+<text x="375.8" y="194" fill="#191919" stroke="#ffffff" stroke-width="4" paint-order="stroke">37.6</text>
+<text x="108" y="226" text-anchor="end" fill="#666666">rsync</text>
+<path fill="#a8a8a8" d="M116 212h261.9a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-261.9z"/>
+<text x="387.9" y="226" fill="#191919" stroke="#ffffff" stroke-width="4" paint-order="stroke">39.4</text>
+<text x="556" y="66" font-weight="600" fill="#191919">1,000 files of 16 KiB</text>
+<path stroke="#e6e6e6" d="M556.0 78V244"/>
+<text x="556.0" y="262" text-anchor="middle" font-size="11" fill="#666666">0</text>
+<path stroke="#e6e6e6" d="M646.0 78V244"/>
+<text x="646.0" y="262" text-anchor="middle" font-size="11" fill="#666666">60</text>
+<path stroke="#e6e6e6" d="M736.0 78V244"/>
+<text x="736.0" y="262" text-anchor="middle" font-size="11" fill="#666666">120</text>
+<path stroke="#e6e6e6" d="M826.0 78V244"/>
+<text x="826.0" y="262" text-anchor="middle" font-size="11" fill="#666666">180</text>
+<text x="548" y="98" text-anchor="end" fill="#191919">shift</text>
+<path fill="#257de0" d="M556 84h0.0a2 2 0 0 1 2 2v14a2 2 0 0 1 -2 2h-0.0z"/>
+<text x="564.0" y="98" fill="#191919" stroke="#ffffff" stroke-width="4" paint-order="stroke">1.2</text>
+<text x="548" y="130" text-anchor="end" fill="#191919">shift, no BBR</text>
+<path fill="#257de0" d="M556 116h0.0a2.55 2.55 0 0 1 2.55 2.55v12.9a2.55 2.55 0 0 1 -2.55 2.55h-0.0z"/>
+<text x="564.5" y="130" fill="#191919" stroke="#ffffff" stroke-width="4" paint-order="stroke">1.7</text>
+<text x="548" y="162" text-anchor="end" fill="#666666">rsync</text>
+<path fill="#a8a8a8" d="M556 148h3.8a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-3.8z"/>
+<text x="569.8" y="162" fill="#191919" stroke="#ffffff" stroke-width="4" paint-order="stroke">5.2</text>
+<text x="548" y="194" text-anchor="end" fill="#666666">rclone</text>
+<path fill="#a8a8a8" d="M556 180h128.3a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-128.3z"/>
+<text x="694.3" y="194" fill="#191919" stroke="#ffffff" stroke-width="4" paint-order="stroke">88.2</text>
+<text x="548" y="226" text-anchor="end" fill="#666666">scp</text>
+<path fill="#a8a8a8" d="M556 212h251.0a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-251.0z"/>
+<text x="817.0" y="226" fill="#191919" stroke="#ffffff" stroke-width="4" paint-order="stroke">170.0</text>
+</svg>

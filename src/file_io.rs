@@ -58,12 +58,50 @@ pub fn open_part(path: &std::path::Path, size: u64) -> io::Result<(File, bool)> 
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        // Private until complete; `apply_metadata` sets the final permissions.
+        opts.custom_flags(libc::O_NOFOLLOW).mode(0o600);
     }
     let existed = path.exists();
     let file = opts.open(path)?;
     file.set_len(size)?;
     Ok((file, existed))
+}
+
+/// Permission bits to send along with a file. 0 where the platform has none.
+pub fn mode_of(meta: &std::fs::Metadata) -> u16 {
+    #[cfg(unix)]
+    return std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) as u16 & 0o777;
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0
+    }
+}
+
+/// Give a received file its modification time (0 = unknown) and permissions (0 = unknown).
+///
+/// The values come from the peer. Only ordinary permissions are honoured, never write access for
+/// group or others. Failure is harmless, so it is only logged.
+pub fn apply_metadata(file: &File, mtime_ns: i64, mode: u16) {
+    if let Some(t) = u64::try_from(mtime_ns)
+        .ok()
+        .filter(|&n| n > 0)
+        .and_then(|n| std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(n)))
+    {
+        if let Err(e) = file.set_modified(t) {
+            tracing::debug!("cannot set modification time: {e}");
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if mode == 0 { 0o644 } else { mode & 0o755 | 0o400 };
+        if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(mode.into())) {
+            tracing::debug!("cannot set permissions: {e}");
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
 }
 
 /// Run blocking file work off the async threads.

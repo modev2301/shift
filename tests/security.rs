@@ -17,7 +17,11 @@ async fn control(s: &TestServer) -> BoxStream {
 }
 
 fn push_msg(path: &str, size: u64) -> Vec<u8> {
-    Encoder::default().str(path).u64(size).u8(0).raw(&[0; 32]).0
+    Encoder::default().str(path).u64(size).u8(0).raw(&[0; 32]).u64(0).u16(0).0
+}
+
+fn put_msg(path: &str, data: &[u8], hash: &[u8; 32]) -> Vec<u8> {
+    Encoder::default().str(path).raw(hash).u64(0).u16(0).raw(data).0
 }
 
 async fn start_push(s: &mut BoxStream, path: &str, size: u64) -> [u8; 16] {
@@ -62,7 +66,10 @@ async fn requests_without_handshake_get_nothing() {
     for handshake in [false, true] {
         for (ty, msg) in [
             (frame::PUSH, push_msg("x", 1)),
-            (frame::PULL, Encoder::default().str("secret").u8(0).0),
+            (frame::LIST, Encoder::default().str("").u8(1).0),
+            (frame::GET, Encoder::default().str("secret").0),
+            (frame::PUT, put_msg("x", b"", blake3::hash(b"").as_bytes())),
+            (frame::PULL, Encoder::default().str("secret").u8(0).u64(0).raw(&[0; 32]).0),
             (frame::MANIFEST, Encoder::default().str("secret").u64(10).raw(blake3::hash(b"top secret").as_bytes()).0),
         ] {
             let mut t = TcpStream::connect(("127.0.0.1", s.port)).await.unwrap();
@@ -119,12 +126,20 @@ async fn path_traversal_is_rejected_everywhere() {
     for p in &paths {
         // push without and with the hash check, pull, manifest
         for flags in [0, 1] {
-            let msg = Encoder::default().str(p).u64(6).u8(flags).raw(&hash).0;
+            let msg = Encoder::default().str(p).u64(6).u8(flags).raw(&hash).u64(0).u16(0).0;
             write_frame(&mut c, frame::PUSH, &msg).await.unwrap();
             assert_refused(&s, &mut c, &format!("push {p:?}")).await;
         }
-        write_frame(&mut c, frame::PULL, &Encoder::default().str(p).u8(0).0).await.unwrap();
+        write_frame(&mut c, frame::PULL, &Encoder::default().str(p).u8(0).u64(0).raw(&[0; 32]).0).await.unwrap();
         assert_refused(&s, &mut c, &format!("pull {p:?}")).await;
+        write_frame(&mut c, frame::GET, &Encoder::default().str(p).0).await.unwrap();
+        assert_refused(&s, &mut c, &format!("get {p:?}")).await;
+        write_frame(&mut c, frame::PUT, &put_msg(p, b"secret", &hash)).await.unwrap();
+        assert_refused(&s, &mut c, &format!("put {p:?}")).await;
+        if !p.is_empty() {
+            write_frame(&mut c, frame::LIST, &Encoder::default().str(p).u8(1).0).await.unwrap();
+            assert_refused(&s, &mut c, &format!("list {p:?}")).await;
+        }
         write_frame(&mut c, frame::MANIFEST, &Encoder::default().str(p).u64(6).raw(&hash).0).await.unwrap();
         assert_refused(&s, &mut c, &format!("manifest {p:?}")).await;
     }
@@ -154,7 +169,7 @@ async fn hostile_lengths_are_rejected() {
         h
     };
     // Announcing a huge message must fail at once, not wait for (or allocate) the payload.
-    for ty in [frame::PUSH, frame::PULL, frame::MANIFEST, frame::DATA, 255] {
+    for ty in [frame::PUSH, frame::PULL, frame::MANIFEST, frame::LIST, frame::PUT, frame::GET, frame::DATA, 255] {
         let mut c = control(&s).await;
         c.write_all(&header(ty, u32::MAX)).await.unwrap();
         assert_refused(&s, &mut c, &format!("frame {ty}")).await;
@@ -308,4 +323,54 @@ async fn unauthenticated_connections_do_not_block_clients() {
     }
     let local = tempfile::tempdir().unwrap();
     s.client().await.push(&write(local.path(), "f", b"x"), "f", CHECK).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn access_can_be_limited_to_one_direction() {
+    let local = tempfile::tempdir().unwrap();
+    let src = write(local.path(), "f", b"data");
+    let dst = local.path().join("g");
+    for (read, write_ok) in [(true, false), (false, true)] {
+        let s = TestServer::start(|o| o.access = shift::Access { read, write: write_ok });
+        write(&s.root(), "old", b"old");
+        let mut c = s.client().await;
+        assert_eq!(c.push(&src, "new", CHECK).await.is_ok(), write_ok);
+        assert_eq!(s.root().join("new").exists(), write_ok);
+        assert_eq!(c.pull("old", &dst).await.is_ok(), read);
+        let mut raw = control(&s).await;
+        write_frame(&mut raw, frame::PUT, &put_msg("put", b"x", blake3::hash(b"x").as_bytes())).await.unwrap();
+        assert_eq!(read_reply(&mut raw).await.is_ok(), write_ok);
+        write_frame(&mut raw, frame::GET, &Encoder::default().str("old").0).await.unwrap();
+        assert_eq!(read_reply(&mut raw).await.is_ok(), read);
+        assert_eq!(c.list("", true).await.is_ok(), read);
+        let _ = std::fs::remove_file(&dst);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inline_files_obey_the_same_rules() {
+    let s = TestServer::start(|o| {
+        o.max_file_size = Some(10);
+        o.allowed_extensions = Some(vec!["txt".into()]);
+    });
+    let mut c = control(&s).await;
+    let hash = |d: &[u8]| *blake3::hash(d).as_bytes();
+    for (name, data, h) in [
+        ("damaged.txt", &b"data"[..], hash(b"other")),
+        ("big.txt", b"0123456789a", hash(b"0123456789a")),
+        ("a.exe", b"x", hash(b"x")),
+    ] {
+        write_frame(&mut c, frame::PUT, &put_msg(name, data, &h)).await.unwrap();
+        assert_refused(&s, &mut c, name).await;
+        assert!(!s.root().join(name).exists(), "{name}");
+    }
+    // While another transfer is writing the same file.
+    let mut other = control(&s).await;
+    start_push(&mut other, "busy.txt", 1).await;
+    write_frame(&mut c, frame::PUT, &put_msg("busy.txt", b"x", &hash(b"x"))).await.unwrap();
+    assert_refused(&s, &mut c, "busy").await;
+    // The session has stayed usable throughout.
+    write_frame(&mut c, frame::PUT, &put_msg("ok.txt", b"x", &hash(b"x"))).await.unwrap();
+    assert_eq!(read_reply(&mut c).await.unwrap().0, frame::PUT_OK);
+    assert_eq!(std::fs::read(s.root().join("ok.txt")).unwrap(), b"x");
 }

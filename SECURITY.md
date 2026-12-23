@@ -21,7 +21,8 @@ public issues.
 - **No silent downgrade.** If TLS was requested and cannot be set up, both client and server exit
   with an error, never falling back to plaintext. A server running with `--tls` refuses plaintext.
 - **Paths are confined to the server's directory.** Absolute paths, `..`, NUL bytes, and symlinks
-  that lead outside are refused, for reading and writing alike.
+  that lead outside are refused, for reading and writing alike. Clients apply the same rules to file
+  names a server sends them.
 - **Resource use is bounded.** Lengths are checked before allocation, decompression stops at the
   declared size, and sessions are limited per address and in total.
 - **Private keys** are written with mode `0600` on Unix.
@@ -35,8 +36,10 @@ public issues.
 - **`--insecure`** encrypts but skips the certificate check. An interceptor who does not know the
   token cannot complete the handshake; the protection is then only as good as the token.
 - **All clients are equal.** Anyone with the token or a client certificate can read, overwrite and
-  add any file below the server's directory. There is no per-user access control and no revocation
-  other than changing the token or regenerating all certificates.
+  add any file below the server's directory. `server.access` can make the server read-only or
+  write-only, for everyone. There are no per-user rights, and no revocation other than changing the
+  token or regenerating all certificates. A write-only server still tells clients whether a file with
+  a hash they supply exists.
 - **Local users of the server machine.** Someone who can already write to the served directory could
   exchange a directory for a symlink between check and use.
 - **Denial of service.** An authenticated client can fill the disk; set `max_file_size` and use a
@@ -48,5 +51,4 @@ shift has not had an independent security audit.
 
 ## Supported versions
 
-Only the latest release. Versions before 0.2 had no authentication, allowed reading and writing
-arbitrary files on the server, and must not be exposed to any network.
+Only the latest release.

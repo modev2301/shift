@@ -3,11 +3,11 @@
 use super::coordinator::{Direction, Job};
 use super::framing::{frame, proto, read_reply, write_frame, Decoder, Encoder, MAX_FILE_SIZE};
 use super::push::{finish_report, open_checkpoint};
-use crate::base::{plan_ranges, FileRange, TransferReport};
-use crate::client::Client;
+use crate::base::{plan_ranges, FileRange, TransferReport, TransferStatus};
+use crate::client::{Client, PullOptions};
 use crate::error::TransferError;
-use crate::file_io::{blocking, open_part};
-use crate::integrity::{hash_range, Hash};
+use crate::file_io::{apply_metadata, blocking, open_part};
+use crate::integrity::{hash_file, hash_range, Hash};
 use crate::paths::{part_path, MAX_PATH_LEN};
 use crate::progress::Progress;
 use crate::resume::SourceId;
@@ -15,19 +15,53 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+/// Flags of `PULL`.
+pub(crate) const PULL_COMPRESS: u8 = 1;
+/// The client's copy is described; the server may answer that it is identical.
+pub(crate) const PULL_CHECK: u8 = 2;
+
 impl Client {
     /// Download `remote` to the file `local`, resuming an earlier partial download if possible.
     pub async fn pull(&mut self, remote: &str, local: &Path) -> Result<TransferReport, TransferError> {
+        self.pull_with(remote, local, PullOptions::default()).await
+    }
+
+    pub async fn pull_with(
+        &mut self,
+        remote: &str,
+        local: &Path,
+        opts: PullOptions,
+    ) -> Result<TransferReport, TransferError> {
         if remote.len() > MAX_PATH_LEN {
             return Err(TransferError::PathDenied("path too long".into()));
         }
         let start = Instant::now();
+        let have = if opts.skip_unchanged && local.is_file() {
+            let local = local.to_path_buf();
+            Some(blocking(move || hash_file(&local)).await?)
+        } else {
+            None
+        };
+        let flags = if self.opts.compress { PULL_COMPRESS } else { 0 } | if have.is_some() { PULL_CHECK } else { 0 };
+        let (have_size, have_hash) = have.unwrap_or_default();
         let mut control = self.acquire().await?;
-        write_frame(&mut control, frame::PULL, &Encoder::default().str(remote).u8(self.opts.compress as u8).0).await?;
-        let (transfer_id, source) = match read_reply(&mut control).await {
+        let msg = Encoder::default().str(remote).u8(flags).u64(have_size).raw(&have_hash);
+        write_frame(&mut control, frame::PULL, &msg.0).await?;
+        let (transfer_id, source, mode) = match read_reply(&mut control).await {
+            Ok((frame::PULL_SKIP, _)) if have.is_some() => {
+                self.release(control);
+                return Ok(TransferReport {
+                    file: remote.to_string(),
+                    status: TransferStatus::Skipped,
+                    file_size: have_size,
+                    transport: self.transport_name(),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    ..Default::default()
+                });
+            }
             Ok((frame::PULL_INFO, p)) => {
                 let mut d = Decoder(&p);
-                (d.array::<16>()?, SourceId { size: d.u64()?, mtime_ns: d.u64()? as i64 })
+                (d.array::<16>()?, SourceId { size: d.u64()?, mtime_ns: d.u64()? as i64 }, d.u16()?)
             }
             Ok(_) => return Err(proto("unexpected reply to PULL")),
             Err(e @ TransferError::RemoteError(_)) => {
@@ -112,6 +146,7 @@ impl Client {
                 "{remote}: content changed during transfer; run again"
             )));
         }
+        apply_metadata(&file, source.mtime_ns, mode);
         drop(file);
         std::fs::rename(&part, local)?;
         finish_report(&mut report, progress.done() - resumed, start);

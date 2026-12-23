@@ -4,6 +4,7 @@
 address = "::"                      # "::" accepts IPv4 and IPv6; use "0.0.0.0" for IPv4 only
 port = 8080                         # TCP; the only port needed
 output_directory = "./downloads"    # the only directory clients can write to or read from
+access = "read-write"               # or "read-only", "write-only"
 max_clients = 100                   # concurrent sessions
 enable_compression = false          # allow LZ4 when clients pull
 # max_file_size = 1073741824        # bytes; default: unlimited

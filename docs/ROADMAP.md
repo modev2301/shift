@@ -2,11 +2,12 @@
 
 Not implemented, roughly in order of usefulness:
 
-- **Recursive pull.** Only single files can be downloaded.
-- **Metadata.** Permissions and modification times are not preserved.
-- **Read-only and write-only access.** Every client that can authenticate can read and write
-  everything below the server's directory.
-- **Forward error correction.** Removed in 0.2: parity data inside a reliable, ordered stream cannot
-  recover anything, since the transport already retransmits. It would only make sense together with
-  a transport based on unreliable datagrams.
+- **Delta transfer.** A changed file is sent again in full.
+- **Several tokens with different rights.** `server.access` applies to all clients alike.
+- **Mirroring**: deleting what no longer exists at the source.
+- **Symlinks and empty directories** are not copied.
+- **Compression of small files.** With compression enabled, they are not batched.
 - **Cleanup of abandoned partial files** on the server.
+
+Tried and dropped: QUIC (see [BENCHMARKS.md](BENCHMARKS.md)), and forward error correction, which
+cannot help inside a transport that already retransmits.

@@ -1,130 +1,220 @@
-# Shift
+<h1 align="center">shift</h1>
 
-[![CI](https://github.com/modev2301/shift/actions/workflows/ci.yml/badge.svg)](https://github.com/modev2301/shift/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org/)
+<p align="center">
+  <b>Copy files fast, over any network, and know they arrived intact.</b><br>
+  Parallel, resumable, authenticated file transfer in a single binary.
+</p>
 
-Shift copies files to and from a server over parallel TCP streams, optionally with TLS. Transfers are
-authenticated, resumable, and verified end to end with BLAKE3. It runs on Linux, macOS and Windows.
+<p align="center">
+  <a href="https://github.com/modev2301/shift/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/modev2301/shift/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://www.rust-lang.org/"><img alt="Rust 1.88+" src="https://img.shields.io/badge/rust-1.88%2B-orange.svg"></a>
+  <a href="https://opensource.org/licenses/MIT"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
+</p>
 
-- **One port.** Everything, including parallel streams and concurrent transfers, uses a single
-  TCP port.
-- **Authenticated.** By a shared token that is never sent over the network, or by mutual TLS.
-- **Resumable.** An interrupted upload or download continues where it stopped, after re-verifying
-  the data already there.
-- **Verified.** Files appear under their final name only after their hash has been checked.
-- **Incremental.** Files the server already has are skipped.
+```console
+$ shift --pin 1a1884ba… -r photos backup.tar nas.local:/
+$ shift ls nas.local:/
+  300.00 MiB  backup.tar
+           -  photos/
+$ shift -r nas.local:/photos ./restored
+```
 
-Version 0.2 is not compatible with 0.1; upgrade servers and clients together.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/benchmark-dark.svg">
+  <img alt="Seconds to upload over an emulated WAN. One 64 MiB file: shift 3.6, shift without BBR 11.5, scp 34.5, rclone 37.6, rsync 39.4. 1,000 files of 16 KiB: shift 1.2, shift without BBR 1.7, rsync 5.2, rclone 88.2, scp 170." src="docs/img/benchmark-light.svg">
+</picture>
 
-## Quick start
+<sub>Encrypted uploads over an emulated link: 40 ms round trip, 0.1% packet loss, 200 Mbit/s.
+[Method, all numbers and caveats](docs/BENCHMARKS.md).</sub>
+
+## Why shift
+
+- **Fast where scp is slow.** Big files are split across parallel streams, and small ones are sent
+  many per round trip, so neither latency nor a lost packet holds everything up.
+- **Picks up where it stopped.** Lose the connection or kill either side, then run the same command
+  again. Data that already arrived is verified, not sent again.
+- **Never leaves a half-written file.** Each file is checked with BLAKE3 on the receiving disk and
+  only then given its name.
+- **Sends only what changed.** Files that are already identical on the other side are skipped.
+- **Secure without ceremony.** Pin the server's fingerprint and you have encryption with no
+  certificates to manage. Or use mutual TLS.
+- **One port, one binary.** No SSH accounts, no port ranges, no runtime dependencies.
+
+## Install
 
 ```bash
-cargo build --release   # target/release/shift
+cargo install --locked --git https://github.com/modev2301/shift
 ```
 
-On the server, the first start creates `config.toml` with a random `auth_token`. Open TCP
-port 8080.
+You need Rust 1.88 or newer and a C compiler. The one binary is both client and server.
+
+> [!NOTE]
+> `shift` is also a builtin of bash, zsh and other shells, which would win. Add this line to your
+> shell's startup file, and in scripts write `env shift`:
+>
+> ```bash
+> alias shift='env shift'
+> ```
+
+## Get started
+
+**1. Start a server.** The first start writes a `config.toml` with a random token and prints the
+server's fingerprint. Allow TCP port 8080 through the firewall.
+
+```console
+$ shift server
+Created config.toml with a random auth token; clients need the same token.
+Listening on [::]:8080, serving ./downloads
+Certificate fingerprint, for clients using --pin:
+  1a1884ba795b9c83533c154cb0eb7be6e5c4b3bfca12886b3fd3f087cc69b55d
+```
+
+**2. Copy something.** Give the client the token from the server's `config.toml`, and the
+fingerprint:
 
 ```bash
-shift server
+export SHIFT_AUTH_TOKEN=...
+shift --pin 1a1884ba795b9c83533c154cb0eb7be6e5c4b3bfca12886b3fd3f087cc69b55d backup.tar server.example.com:/
 ```
 
-On the client, supply the same token and copy files:
+> [!IMPORTANT]
+> Without `--pin` or `--tls`, a connection is authenticated but **not encrypted**. That is fine on a
+> network you trust, and the fastest option there.
 
-```bash
-export SHIFT_AUTH_TOKEN=<token from the server's config.toml>
-shift backup.tar server.example.com:/backups/
-shift server.example.com:/backups/backup.tar ./
+## Everyday use
+
+| | |
+|---|---|
+| Upload a file | `shift a.iso host:/isos/` |
+| Upload under another name | `shift a.iso host:/isos/b.iso` |
+| Upload a directory | `shift -r project host:/backup/` |
+| Upload only its contents | `shift -r project/ host:/backup/` |
+| Download a file | `shift host:/isos/a.iso ./` |
+| Download a directory | `shift -r host:/backup/project ./` |
+| See what is there | `shift ls host:/backup`, or `ls -r` for everything |
+| Resume, or sync changes | run the same command again |
+| Use another port, or IPv6 | `shift a.iso host:9000:/` or `shift a.iso '[2001:db8::1]:/'` |
+
+Paths are relative to the directory the server serves; nothing outside it can be reached.
+Modification times and permissions are kept, except that received files are never writable by group
+or others. Symlinks and empty directories are not copied.
+
+The exit status is 0 only if every file made it. For scripts, `--json` prints one object per file:
+
+```json
+{"file":"backup.tar","status":"completed","bytes":314572800,"duration_ms":556,"throughput_mib_s":538.8,"streams_peak":8,"ranges_resumed":0,"transport":"tcp+tls", ...}
 ```
 
-**This default mode is authenticated but not encrypted.** The simplest way to encrypt is to pin the
-certificate fingerprint that the server prints when it starts:
-
-```bash
-shift --pin 3f1c...e9 backup.tar server.example.com:/backups/
-```
-
-For certificates on both sides, generate a set and give clients `ca.pem`, `client.pem` and
-`client-key.pem`. No token is needed then, and the server refuses anyone without a certificate.
-
-```bash
-shift tls-keygen ./tls-certs --san server.example.com --san 203.0.113.7
-shift server --tls
-shift --tls backup.tar server.example.com:/backups/
-```
-
-See [SECURITY.md](SECURITY.md) for what each mode does and does not protect against.
-
-## Usage
-
-```
-shift [OPTIONS] SOURCE... HOST[:PORT]:/PATH     upload
-shift [OPTIONS] HOST[:PORT]:/PATH DEST          download one file
-```
-
-- Remote paths are relative to the server's `output_directory`; `/` is that directory. Nothing
-  outside can be reached.
-- `shift a.bin host:/x` creates the file `x`; `shift a.bin host:/x/` creates `x/a.bin`.
-- `shift -r dir host:/` creates `dir/...`; `shift -r dir/ host:/` copies the contents, as with rsync.
-- IPv6 addresses need brackets: `[2001:db8::1]:8080:/file`.
-- A `user@` prefix is accepted and ignored.
-- The exit status is 0 only if every file was transferred or skipped as unchanged.
+<details>
+<summary><b>All options</b></summary>
 
 | Option | |
 |---|---|
-| `-r`, `--recursive` | Send directories |
-| `--force` | Send files even if the server already has them |
-| `--streams N` | Fix the number of parallel streams (default: automatic) |
-| `--stats`, `--json` | Statistics for each file, as text on stderr or JSON on stdout |
-| `--pin FINGERPRINT` | Encrypt; accept only this server certificate |
-| `--tls`, `--tls-dir DIR` | Mutual TLS, with certificates from `DIR` (default `$TLS_CERT_DIR` or `./tls-certs`) |
-| `--insecure` | Encrypt without verifying the certificate. For testing |
+| `-r`, `--recursive` | Copy directories |
+| `--force` | Transfer files even if the other side already has identical ones |
+| `--streams N` | Fix the number of parallel streams (default: adapts to the link) |
+| `--stats` | Statistics for each file |
+| `--json` | One JSON object per file on stdout |
+| `--pin FINGERPRINT` | Encrypt, and accept only the server with this fingerprint |
+| `--tls`, `--tls-dir DIR` | Mutual TLS with the certificates in `DIR` (default `$TLS_CERT_DIR` or `./tls-certs`) |
+| `--insecure` | Encrypt without verifying the server. For testing |
 | `-c`, `--config FILE` | Configuration file (default `./config.toml`) |
+
+</details>
+
+## Security
+
+| Mode | Server is verified by | Client is verified by | Encrypted |
+|---|---|---|---|
+| default | token | token | no |
+| `--pin` | fingerprint and token | token | yes |
+| `--tls` | certificate | certificate | yes |
+
+The token never crosses the network: both sides prove that they know it. TLS 1.3 uses a hybrid
+post-quantum key exchange. If encryption was asked for and is not possible, the transfer fails; it
+never falls back to plaintext.
+
+For mutual TLS, create the certificates once. The server then turns away everyone without one:
+
+```bash
+shift tls-keygen ./tls-certs --san server.example.com
+shift server --tls
+shift --tls backup.tar server.example.com:/
+```
+
+Clients need `ca.pem`, `client.pem` and `client-key.pem` from that directory.
+
+[SECURITY.md](SECURITY.md) has the threat model, including what shift does *not* protect against. It
+has not been audited independently.
 
 ## Configuration
 
-[`config.toml`](config.toml) lists every setting with its default. Unknown keys cause a warning.
-`SHIFT_AUTH_TOKEN` overrides the token in the file.
+Everything has a default. The most useful server settings in `config.toml`:
 
-The server refuses to start without a token (unless it uses `--tls`), or with the
-`shift_default_token` of older sample configurations. `--allow-default-token` permits the latter for
-local development.
+```toml
+[server]
+port = 8080
+output_directory = "./downloads"  # the only directory clients can reach
+access = "read-write"             # or "read-only", "write-only"
+max_file_size = 1073741824        # bytes
 
-## Performance
+[security]
+auth_token = "..."                # SHIFT_AUTH_TOKEN takes precedence
+```
 
-Uploads of random data, median of 3 runs, in MiB/s:
+[config.toml](config.toml) lists them all.
 
-| | Loopback, 1 GiB | Emulated WAN, 64 MiB |
-|---|---:|---:|
-| shift (plaintext) | 1117 | 18 |
-| shift (TLS) | 1059 | 18 |
-| shift (TLS), without BBR | | 6 |
-| scp | 435 | 2 |
-| rsync over ssh | 448 | 2 |
-| rclone over sftp | 291 | 2 |
+**On long or lossy links**, let the sending machine use BBR congestion control. Shift asks Linux for
+it automatically; if the kernel does not offer it:
 
-The WAN has a 40 ms round trip, 0.1% packet loss and 200 Mbit/s. Much of the difference there is
-congestion control: on Linux, shift asks for TCP BBR where the kernel allows it, while the others use
-the system default, CUBIC here. With BBR they reach 13-14 MiB/s.
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md) has the commands, how to enable BBR, and caveats.
+```bash
+sudo modprobe tcp_bbr && sudo sysctl net.ipv4.tcp_allowed_congestion_control="reno cubic bbr"
+```
 
-## Development
+## How it works
+
+```mermaid
+flowchart LR
+    F[Source file] --> R[8 MiB ranges]
+    R --> S1[stream 1] & S2[stream 2] & S3[stream …]
+    S1 & S2 & S3 --> P[NAME.shift.part]
+    P --> H{BLAKE3 of file<br>on disk matches?}
+    H -- yes --> D[renamed to NAME]
+    H -- no --> X[reported as failed]
+```
+
+Streams take ranges from a shared queue, so a slow or broken stream holds up only what it was
+carrying, and that is handed to another. Shift adds streams for as long as that raises throughput.
+Files up to 512 KiB skip all this and travel inside the request.
+
+[docs/PROTOCOL.md](docs/PROTOCOL.md) describes the protocol in full.
+
+### When to use something else
+
+- **rsync**, if large files change a little at a time: shift sends a changed file again in full.
+  Also for deletions, symlinks, ownership, or if all you have is SSH.
+- **rclone**, for cloud storage.
+
+## As a library
+
+```rust
+let connect = ConnectOptions { token: Some(token), ..Default::default() };
+let mut client = Client::connect("server", 8080, &connect, TransferOptions::default()).await?;
+let report = client.push("data.bin".as_ref(), "backup/data.bin", PushOptions::default()).await?;
+```
+
+The server embeds just as easily; `cargo doc --open` has the details.
+
+## Contributing
 
 ```bash
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
-cargo audit
-cargo bench
 ```
 
-- `tests/transfer.rs`: transfers over every transport, resume, reconnection, limits
-- `tests/security.rs`: authentication, path traversal, malformed input, TLS verification
-- `tests/cli.rs`: the binary, including resuming after the server is killed
-
-[docs/PROTOCOL.md](docs/PROTOCOL.md) describes the protocol, [docs/ROADMAP.md](docs/ROADMAP.md) what
-is missing.
+Ideas for what to work on are in the [roadmap](docs/ROADMAP.md). Please report vulnerabilities as
+described in [SECURITY.md](SECURITY.md), not in public issues.
 
 ## License
 

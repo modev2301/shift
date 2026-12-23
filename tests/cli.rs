@@ -171,8 +171,6 @@ fn encrypted_modes() {
         let o = e.run(&["--tls-dir", "certs", "--json", "f", &dest]);
         assert!(o.status.success(), "{}", stderr(&o));
         assert_eq!(reports(&o)[0]["transport"], "tcp+tls");
-        let o = e.run(&["--tls-dir", "certs", "--tcp", "--force", "--json", "f", &dest]);
-        assert_eq!(reports(&o)[0]["transport"], "tcp+tls");
         assert!(!e.run(&["f", &dest]).status.success(), "plaintext must be refused");
     }
     let s = e.server(&[]);
@@ -213,4 +211,49 @@ fn resume_after_server_is_killed() {
     assert!(r["ranges_resumed"].as_u64().unwrap() >= 1, "{r}");
     assert!(r["bytes"].as_u64().unwrap() < data.len() as u64);
     assert!(std::fs::read(e.path().join("root/big")).unwrap() == data);
+}
+
+#[test]
+fn recursive_download_and_ls() {
+    let e = Env::new();
+    let s = e.server(&[]);
+    let host = format!("127.0.0.1:{}", s.port);
+    write(e.path(), "root/proj/a.txt", b"aaa");
+    write(e.path(), "root/proj/sub/b.bin", &noise(9 * MIB, 1));
+    write(e.path(), "root/proj/sub/empty", b"");
+
+    let o = e.run(&["ls", &format!("{host}:/proj")]);
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(o.status.success() && out.contains("a.txt") && out.contains("sub/") && !out.contains("b.bin"), "{out}");
+    let o = e.run(&["ls", "-r", "--json", &format!("{host}:/proj")]);
+    assert_eq!(reports(&o).len(), 4);
+
+    let files = ["a.txt", "sub", "sub/b.bin", "sub/empty"];
+    let o = e.run(&["-r", &format!("{host}:/proj"), "got"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stderr(&o).contains("3 transferred"), "{}", stderr(&o));
+    assert_eq!(listing(&e.path().join("got/proj")), files);
+    assert!(std::fs::read(e.path().join("got/proj/sub/b.bin")).unwrap() == noise(9 * MIB, 1));
+    let o = e.run(&["-r", &format!("{host}:/proj/"), "contents"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(listing(&e.path().join("contents")), files);
+
+    // Only what differs is fetched again.
+    write(e.path(), "got/proj/a.txt", b"bbb");
+    let o = e.run(&["-r", &format!("{host}:/proj"), "got"]);
+    assert!(stderr(&o).contains("1 transferred") && stderr(&o).contains("2 unchanged"), "{}", stderr(&o));
+    assert_eq!(std::fs::read(e.path().join("got/proj/a.txt")).unwrap(), b"aaa");
+
+    let (a, b) = (format!("{host}:/proj/a.txt"), format!("{host}:/proj/sub/b.bin"));
+    assert!(e.run(&[&a, &b, "two/"]).status.success());
+    assert_eq!(listing(&e.path().join("two")), ["a.txt", "b.bin"]);
+    for args in [
+        vec![&*a, &a, "two/"],
+        vec![&a, &b, "not-a-directory"],
+        vec![&a, "other:/x", "two/"],
+        vec!["-r", &*format!("{host}:/missing"), "two/"],
+        vec![&format!("{host}:/"), "two/"],
+    ] {
+        assert_eq!(e.run(&args).status.code(), Some(1), "{args:?}");
+    }
 }

@@ -7,7 +7,7 @@ use crate::base::{plan_ranges, FileRange, TransferReport, TransferStatus};
 use crate::client::Client;
 use crate::config::MAX_STREAMS;
 use crate::error::TransferError;
-use crate::file_io::blocking;
+use crate::file_io::{blocking, mode_of};
 use crate::integrity::{hash_range, Hash};
 use crate::paths::MAX_PATH_LEN;
 use crate::progress::Progress;
@@ -41,7 +41,8 @@ impl Client {
         }
         let start = Instant::now();
         let file = Arc::new(std::fs::File::open(local)?);
-        let source = SourceId::of(&file.metadata()?);
+        let meta = file.metadata()?;
+        let source = SourceId::of(&meta);
         let size = source.size;
 
         let hash_all = || {
@@ -55,7 +56,13 @@ impl Client {
 
         let mut control = self.acquire().await?;
         let flags = if opts.skip_unchanged { PUSH_CHECK } else { 0 };
-        let msg = Encoder::default().str(remote).u64(size).u8(flags).raw(&known.unwrap_or_default());
+        let msg = Encoder::default()
+            .str(remote)
+            .u64(size)
+            .u8(flags)
+            .raw(&known.unwrap_or_default())
+            .u64(source.mtime_ns as u64)
+            .u16(mode_of(&meta));
         write_frame(&mut control, frame::PUSH, &msg.0).await?;
 
         let mut report = TransferReport {

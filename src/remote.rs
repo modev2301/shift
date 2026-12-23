@@ -1,6 +1,7 @@
 //! Command-line locations (`[user@]host[:port]:path`) and the mapping of local files to
 //! destination paths.
 
+use crate::client::ListEntry;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
@@ -62,7 +63,8 @@ pub struct Upload {
     pub size: u64,
 }
 
-fn to_remote(path: &Path) -> Result<String, String> {
+/// `/`-separated form of a relative path. `None` if it is not valid UTF-8.
+pub(crate) fn to_remote(path: &Path) -> Option<String> {
     let parts: Option<Vec<&str>> = path
         .components()
         .filter_map(|c| match c {
@@ -70,7 +72,11 @@ fn to_remote(path: &Path) -> Result<String, String> {
             _ => None,
         })
         .collect();
-    parts.map(|p| p.join("/")).ok_or_else(|| format!("{}: name is not valid UTF-8", path.display()))
+    parts.map(|p| p.join("/"))
+}
+
+fn to_remote_or_err(path: &Path) -> Result<String, String> {
+    to_remote(path).ok_or_else(|| format!("{}: name is not valid UTF-8", path.display()))
 }
 
 /// Expand sources to the files to send, largest first.
@@ -105,7 +111,7 @@ pub fn plan_uploads(sources: &[String], dest: &RemotePath, recursive: bool) -> R
                 dest.path.clone()
             } else {
                 let name = path.file_name().ok_or_else(|| format!("{}: no file name", path.display()))?;
-                join(to_remote(Path::new(name))?)
+                join(to_remote_or_err(Path::new(name))?)
             };
             out.push(Upload { local: path.clone(), remote, size: meta.len() });
             continue;
@@ -130,7 +136,7 @@ pub fn plan_uploads(sources: &[String], dest: &RemotePath, recursive: bool) -> R
             }
             let rel = entry.path().strip_prefix(path).map_err(|e| e.to_string())?;
             let size = entry.metadata().map_err(|e| e.to_string())?.len();
-            out.push(Upload { local: entry.path().into(), remote: join(to_remote(&prefix.join(rel))?), size });
+            out.push(Upload { local: entry.path().into(), remote: join(to_remote_or_err(&prefix.join(rel))?), size });
         }
     }
 
@@ -141,6 +147,34 @@ pub fn plan_uploads(sources: &[String], dest: &RemotePath, recursive: bool) -> R
         }
     }
     out.sort_by_key(|u| std::cmp::Reverse(u.size));
+    Ok(out)
+}
+
+/// A file on the server and where it goes locally.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Download {
+    pub remote: String,
+    pub local: PathBuf,
+    pub size: u64,
+}
+
+/// Map the recursive listing of `source` to local files below the existing directory `dest`, with
+/// the same rules as for uploads: `host:/dir` creates `dest/dir/...`, `host:/dir/` its contents.
+///
+/// The names come from the server, so each is confined to `dest`, following no symlink out of it.
+pub fn plan_downloads(source: &RemotePath, listing: &[ListEntry], dest: &Path) -> Result<Vec<Download>, String> {
+    let dir = source.path.trim_end_matches('/');
+    let name = if source.is_dir_like() { "" } else { dir.rsplit('/').next().unwrap_or_default() };
+    let join = |a: &str, b: &str| match (a, b) {
+        ("", x) | (x, "") => x.to_string(),
+        _ => format!("{a}/{b}"),
+    };
+    let mut out = Vec::new();
+    for e in listing.iter().filter(|e| !e.is_dir) {
+        let local = crate::paths::resolve_under_root(dest, &join(name, &e.path))
+            .map_err(|err| format!("{:?}: unsafe name in the server's listing: {err}", e.path))?;
+        out.push(Download { remote: join(dir, &e.path), local, size: e.size });
+    }
     Ok(out)
 }
 
@@ -196,5 +230,27 @@ mod tests {
         assert!(fails(&[p("missing")]));
         assert!(fails(&[p("nomatch*")]));
         assert!(fails(&[p("dir/small"), p("dir/small")]), "same destination");
+    }
+
+    #[test]
+    fn maps_downloads_and_confines_them() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let entry = |path: &str, is_dir| ListEntry { path: path.into(), is_dir, size: 1 };
+        let plan = |src: &str, e: ListEntry| plan_downloads(&remote(src), &[e], d.path());
+        let one = |src: &str, path: &str| {
+            let p = plan(src, entry(path, false)).unwrap().remove(0);
+            (p.remote, p.local.strip_prefix(&root).unwrap().to_str().unwrap().replace('\\', "/"))
+        };
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(one("h:/a/dir", "x/y"), pair("a/dir/x/y", "dir/x/y"));
+        assert_eq!(one("h:/a/dir/", "x/y"), pair("a/dir/x/y", "x/y"));
+        assert_eq!(one("h:/", "x"), pair("x", "x"));
+        assert_eq!(one("h:/a/file", ""), pair("a/file", "file"));
+        assert!(plan("h:/", entry("d", true)).unwrap().is_empty());
+        for bad in ["../x", "/etc/passwd", "a/../../x", "a\0b"] {
+            assert!(plan("h:/", entry(bad, false)).is_err(), "{bad:?}");
+        }
+        assert!(plan("h:/..", entry("x", false)).is_err());
     }
 }

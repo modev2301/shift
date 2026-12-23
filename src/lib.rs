@@ -19,6 +19,7 @@
 
 pub mod auth;
 pub mod base;
+pub mod batch;
 pub mod client;
 pub mod compression;
 pub mod config;
@@ -36,8 +37,8 @@ pub mod transport;
 pub mod utils;
 
 pub use base::{FileRange, TransferReport, TransferStatus};
-pub use client::{Client, ManifestEntry, TransferOptions};
-pub use config::Config;
+pub use client::{Client, ListEntry, Listing, ManifestEntry, PullOptions, TransferOptions};
+pub use config::{Access, Config};
 pub use error::TransferError;
 pub use server::{Server, ServerOptions};
 pub use tls::ServerTrust;

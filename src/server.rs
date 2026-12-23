@@ -6,14 +6,16 @@
 
 use crate::auth::{random_bytes, validate_server_token, AuthKey};
 use crate::base::FileRange;
-use crate::config::{Config, DEFAULT_PORT, MAX_STREAMS};
+use crate::config::{Access, Config, DEFAULT_PORT, MAX_STREAMS};
 use crate::error::TransferError;
-use crate::file_io::{blocking, open_part};
+use crate::file_io::{apply_metadata, blocking, mode_of, open_part};
 use crate::integrity::{hash_range, Hash};
-use crate::paths::{part_path, resolve_under_root};
+use crate::paths::{part_path, resolve_under_root, MAX_PATH_LEN};
 use crate::resume::SourceId;
 use crate::tls::{self, Fingerprint};
 use crate::transfer::framing::*;
+use crate::transfer::inline::Content;
+use crate::transfer::pull::{PULL_CHECK, PULL_COMPRESS};
 use crate::transfer::push::PUSH_CHECK;
 use crate::transfer::receiver::{receive_chunk, Buffers};
 use crate::transfer::sender::{send_range, SendOptions};
@@ -35,6 +37,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Connections that have not authenticated yet, per address and in total.
 const MAX_PENDING_PER_IP: usize = MAX_STREAMS + 16;
 const MAX_PENDING: usize = 4 * MAX_PENDING_PER_IP;
+/// Size at which a batch of directory entries is sent.
+const LIST_BATCH: usize = 64 * 1024;
 /// First byte of a TLS handshake record. The shift protocol starts with `S`.
 const TLS_HANDSHAKE: u8 = 0x16;
 
@@ -50,6 +54,7 @@ pub struct ServerOptions {
     pub tls_dir: Option<PathBuf>,
     /// Where the self-signed identity is kept when `tls_dir` is unset.
     pub state_dir: PathBuf,
+    pub access: Access,
     pub max_sessions: usize,
     pub max_sessions_per_ip: usize,
     pub max_file_size: Option<u64>,
@@ -68,6 +73,7 @@ impl ServerOptions {
             allow_default_token: false,
             tls_dir: None,
             state_dir: state_dir.into(),
+            access: Access::default(),
             max_sessions: 100,
             max_sessions_per_ip: 10,
             max_file_size: None,
@@ -85,6 +91,7 @@ impl ServerOptions {
         })?;
         Ok(Self {
             listen: (ip, s.port).into(),
+            access: s.access,
             max_sessions: s.max_clients,
             max_sessions_per_ip: config.security.max_connections_per_ip,
             max_file_size: s.max_file_size,
@@ -218,6 +225,7 @@ struct State {
     key: Option<AuthKey>,
     /// Plaintext connections are refused.
     require_tls: bool,
+    access: Access,
     max_file_size: u64,
     allowed_extensions: Option<HashSet<String>>,
     compress: bool,
@@ -253,6 +261,9 @@ impl State {
             if !allowed.contains(&ext) {
                 return Err(TransferError::PathDenied(format!("file extension {ext:?} is not accepted")));
             }
+        }
+        if dest.is_dir() {
+            return Err(TransferError::PathDenied("destination is a directory; end the path with '/'".into()));
         }
         Ok(())
     }
@@ -297,6 +308,7 @@ impl Server {
             root,
             key: token.as_deref().map(AuthKey::new),
             require_tls: opts.tls_dir.is_some(),
+            access: opts.access,
             max_file_size: opts.max_file_size.unwrap_or(MAX_FILE_SIZE).min(MAX_FILE_SIZE),
             allowed_extensions: extensions
                 .map(|v| v.iter().map(|e| e.trim_start_matches('.').to_lowercase()).collect()),
@@ -422,12 +434,23 @@ async fn serve_control(state: &Arc<State>, s: &mut BoxStream, ip: IpAddr) -> Res
         .ok_or_else(|| TransferError::RemoteError("too many sessions; try again later".into()))?;
     while let Some((ty, len)) = read_header(s).await? {
         let request = match ty {
-            frame::PUSH | frame::PULL | frame::MANIFEST => read_payload(s, len).await?,
+            frame::PUSH | frame::PULL | frame::PUT | frame::GET | frame::MANIFEST | frame::LIST => {
+                read_payload(s, len).await?
+            }
             _ => return Err(proto(format!("unexpected message {ty}"))),
         };
         // An inner error refuses this request only; an outer one ends the session.
         let refused = match ty {
+            frame::PUSH | frame::PUT if !state.access.write => {
+                Err(TransferError::PathDenied("this server is read-only".into()))
+            }
+            frame::PULL | frame::GET | frame::LIST if !state.access.read => {
+                Err(TransferError::PathDenied("this server is write-only".into()))
+            }
             frame::PUSH => serve_push(state, s, &request, ip).await?,
+            frame::LIST => serve_list(state, s, &request).await?,
+            frame::PUT => serve_put(state, s, &request, ip).await?,
+            frame::GET => serve_get(state, s, &request, ip).await?,
             frame::PULL => serve_pull(state, s, &request, ip).await?,
             _ => serve_manifest(state, s, &request).await?,
         };
@@ -469,9 +492,64 @@ async fn serve_manifest(state: &Arc<State>, s: &mut BoxStream, request: &[u8]) -
     }
 }
 
+/// Send a listing in batches while the directory is still being read, so that memory use does not
+/// grow with its size.
+async fn serve_list(state: &Arc<State>, s: &mut BoxStream, request: &[u8]) -> Served {
+    let mut d = Decoder(request);
+    let (name, recursive) = (d.str()?.to_string(), d.u8()? == 1);
+    d.finish()?;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+    let root = state.root.clone();
+    let walk = tokio::spawn(blocking(move || {
+        let is_root = name.split('/').all(|c| c.is_empty() || c == ".");
+        let path = if is_root { root } else { resolve_under_root(&root, &name)? };
+        let meta = std::fs::metadata(&path).map_err(|_| TransferError::FileNotFound(name.into()))?;
+        if meta.is_file() {
+            let _ = tx.blocking_send(Encoder::default().str("").u8(0).u64(meta.len()).0);
+            return Ok(0);
+        }
+        let depth = if recursive { usize::MAX } else { 1 };
+        let mut skipped = 0u64;
+        let mut batch = Encoder::default();
+        for entry in walkdir::WalkDir::new(&path).min_depth(1).max_depth(depth).sort_by_file_name() {
+            let Ok(entry) = entry else {
+                skipped += 1;
+                continue;
+            };
+            let ty = entry.file_type();
+            if crate::resume::is_working_file(entry.path()) {
+                continue;
+            }
+            let rel = entry.path().strip_prefix(&path).ok().and_then(crate::remote::to_remote);
+            let size = if ty.is_dir() { Some(0) } else { entry.metadata().ok().map(|m| m.len()) };
+            match (rel, size) {
+                (Some(rel), Some(size)) if rel.len() <= MAX_PATH_LEN && (ty.is_file() || ty.is_dir()) => {
+                    batch = batch.str(&rel).u8(ty.is_dir() as u8).u64(size);
+                }
+                _ => skipped += 1,
+            }
+            if batch.0.len() >= LIST_BATCH && tx.blocking_send(std::mem::take(&mut batch.0)).is_err() {
+                return Ok(skipped); // the client is gone
+            }
+        }
+        if !batch.0.is_empty() {
+            let _ = tx.blocking_send(batch.0);
+        }
+        Ok(skipped)
+    }));
+    while let Some(batch) = with_keepalive(s, async { Ok(rx.recv().await) }).await? {
+        write_frame(s, frame::LIST_ENTRIES, &batch).await?;
+    }
+    match walk.await.map_err(|e| TransferError::Io(std::io::Error::other(e)))? {
+        Ok(skipped) => Ok(Ok(write_frame(s, frame::LIST_END, &skipped.to_le_bytes()).await?)),
+        Err(e) => Ok(Err(e)),
+    }
+}
+
 async fn serve_push(state: &Arc<State>, s: &mut BoxStream, request: &[u8], ip: IpAddr) -> Served {
     let mut d = Decoder(request);
     let (name, size, flags, hash) = (d.str()?.to_string(), d.u64()?, d.u8()?, d.array::<32>()?);
+    let (mtime_ns, mode) = (d.u64()? as i64, d.u16()?);
     d.finish()?;
 
     enum Prepared {
@@ -483,9 +561,6 @@ async fn serve_push(state: &Arc<State>, s: &mut BoxStream, request: &[u8], ip: I
         blocking(move || {
             let dest = resolve_under_root(&state.root, &name)?;
             state.check_push_policy(&dest, size)?;
-            if dest.is_dir() {
-                return Err(TransferError::PathDenied("destination is a directory; end the path with '/'".into()));
-            }
             if flags & PUSH_CHECK != 0 && has_content(&dest, size, &hash) {
                 return Ok(Prepared::Have);
             }
@@ -532,6 +607,7 @@ async fn serve_push(state: &Arc<State>, s: &mut BoxStream, request: &[u8], ip: I
         transfer.file.sync_all()?;
         let ok = hash_range(&transfer.file, 0, size)? == expected;
         if ok {
+            apply_metadata(&transfer.file, mtime_ns, mode);
             std::fs::rename(part_path(&dest), &dest)?;
         }
         // Held until the rename is done, even if the client disconnects meanwhile.
@@ -551,27 +627,85 @@ async fn serve_push(state: &Arc<State>, s: &mut BoxStream, request: &[u8], ip: I
     Ok(Ok(()))
 }
 
+async fn serve_put(state: &Arc<State>, s: &mut BoxStream, request: &[u8], ip: IpAddr) -> Served {
+    let mut d = Decoder(request);
+    let name = d.str()?.to_string();
+    let content = Content::decode(d)?;
+    let size = content.data.len() as u64;
+    let store = {
+        let (state, name) = (state.clone(), name.clone());
+        blocking(move || {
+            let dest = resolve_under_root(&state.root, &name)?;
+            state.check_push_policy(&dest, size)?;
+            let _reservation = state.reserve(&dest)?;
+            content.store(&dest)
+        })
+    };
+    if let Err(e) = with_keepalive(s, async { Ok(store.await) }).await? {
+        return Ok(Err(e));
+    }
+    write_frame(s, frame::PUT_OK, &[]).await?;
+    info!(%ip, file = ?name, size, "received");
+    Ok(Ok(()))
+}
+
+async fn serve_get(state: &Arc<State>, s: &mut BoxStream, request: &[u8], ip: IpAddr) -> Served {
+    let mut d = Decoder(request);
+    let name = d.str()?.to_string();
+    d.finish()?;
+    let read = {
+        let (state, name) = (state.clone(), name.clone());
+        blocking(move || {
+            let path = resolve_under_root(&state.root, &name)?;
+            require_file(&path, &name)?;
+            Content::read(&path)
+        })
+    };
+    match with_keepalive(s, async { Ok(read.await) }).await? {
+        Ok(Some(content)) => {
+            let mut reply = Vec::new();
+            append_frame(&mut reply, frame::GET_FILE, &content.encode(Encoder::default()))?;
+            write_all_timed(s, &reply).await?;
+            info!(%ip, file = ?name, size = content.data.len(), "served");
+        }
+        Ok(None) => write_frame(s, frame::GET_TOO_LARGE, &[]).await?,
+        Err(e) => return Ok(Err(e)),
+    }
+    Ok(Ok(()))
+}
+
+/// Checked before opening, since opening a FIFO would block.
+fn require_file(path: &Path, name: &str) -> Result<(), TransferError> {
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() => Ok(()),
+        _ => Err(TransferError::FileNotFound(name.into())),
+    }
+}
+
 async fn serve_pull(state: &Arc<State>, s: &mut BoxStream, request: &[u8], ip: IpAddr) -> Served {
     let mut d = Decoder(request);
-    let (name, compress) = (d.str()?.to_string(), d.u8()? == 1);
+    let (name, flags) = (d.str()?.to_string(), d.u8()?);
+    let (have_size, have_hash) = (d.u64()?, d.array::<32>()?);
     d.finish()?;
     let open = {
         let (state, name) = (state.clone(), name.clone());
         blocking(move || {
             let path = resolve_under_root(&state.root, &name)?;
-            // Checked before opening: opening a FIFO would block.
-            if !std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
-                return Err(TransferError::FileNotFound(name.into()));
+            require_file(&path, &name)?;
+            if flags & PULL_CHECK != 0 && has_content(&path, have_size, &have_hash) {
+                return Ok(None);
             }
             let file = File::open(&path)?;
-            let id = SourceId::of(&file.metadata()?);
-            Ok((file, id, crate::utils::is_file_compressible(&path)))
+            let meta = file.metadata()?;
+            Ok(Some((file, SourceId::of(&meta), mode_of(&meta), crate::utils::is_file_compressible(&path))))
         })
     };
-    let (file, source, compressible) = match open.await {
-        Ok(v) => v,
+    let (file, source, mode, compressible) = match with_keepalive(s, async { Ok(open.await) }).await? {
+        Ok(Some(v)) => v,
+        Ok(None) => return Ok(Ok(write_frame(s, frame::PULL_SKIP, &[]).await?)),
         Err(e) => return Ok(Err(e)),
     };
+    let compress = flags & PULL_COMPRESS != 0;
     let opts = SendOptions::new(state.chunk_size, compress && state.compress && compressible);
     let reg = state.register(Transfer::new(Kind::Pull(opts), file, source.size))?;
     let hash_task = {
@@ -579,7 +713,7 @@ async fn serve_pull(state: &Arc<State>, s: &mut BoxStream, request: &[u8], ip: I
         // Runs alongside the transfer, so that the client need not wait for it up front.
         tokio::spawn(blocking(move || hash_range(&transfer.file, 0, transfer.size)))
     };
-    let info = Encoder::default().raw(&reg.id).u64(source.size).u64(source.mtime_ns as u64);
+    let info = Encoder::default().raw(&reg.id).u64(source.size).u64(source.mtime_ns as u64).u16(mode);
     write_frame(s, frame::PULL_INFO, &info.0).await?;
     loop {
         let (ty, len) = read_header(s).await?.ok_or_else(|| proto(format!("client left while pulling {name:?}")))?;

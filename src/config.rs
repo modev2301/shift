@@ -28,6 +28,7 @@ pub struct ServerConfig {
     pub port: u16,
     /// Pushed files land here, and only files below here can be pulled.
     pub output_directory: String,
+    pub access: Access,
     /// Concurrent client sessions, over all addresses.
     pub max_clients: usize,
     /// Allow compression of files served to pulling clients.
@@ -54,6 +55,43 @@ pub struct ClientConfig {
     pub socket_recv_buffer_size: Option<usize>,
 }
 
+/// What clients may do. In the file: "read-write", "read-only" or "write-only".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
+pub struct Access {
+    pub read: bool,
+    pub write: bool,
+}
+
+impl Default for Access {
+    fn default() -> Self {
+        Self { read: true, write: true }
+    }
+}
+
+impl From<Access> for String {
+    fn from(a: Access) -> Self {
+        match (a.read, a.write) {
+            (true, false) => "read-only",
+            (false, true) => "write-only",
+            _ => "read-write",
+        }
+        .into()
+    }
+}
+
+impl TryFrom<String> for Access {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, String> {
+        match s.as_str() {
+            "read-write" => Ok(Self { read: true, write: true }),
+            "read-only" => Ok(Self { read: true, write: false }),
+            "write-only" => Ok(Self { read: false, write: true }),
+            _ => Err(format!("access must be read-write, read-only or write-only, not {s:?}")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SecurityConfig {
@@ -69,6 +107,7 @@ impl Default for ServerConfig {
             address: "::".into(),
             port: DEFAULT_PORT,
             output_directory: "./downloads".into(),
+            access: Access::default(),
             max_clients: 100,
             enable_compression: false,
             max_file_size: None,
@@ -110,7 +149,7 @@ impl Config {
 
     pub fn parse(text: &str) -> Result<Self, TransferError> {
         for key in unknown_keys(&toml::from_str(text)?) {
-            tracing::warn!("config: ignoring unknown or removed setting `{key}`");
+            tracing::warn!("config: ignoring unknown setting `{key}`");
         }
         Ok(toml::from_str(text)?)
     }
@@ -129,6 +168,7 @@ fn unknown_keys(table: &toml::Table) -> Vec<String> {
                 "address",
                 "port",
                 "output_directory",
+                "access",
                 "max_clients",
                 "enable_compression",
                 "max_file_size",
@@ -184,7 +224,7 @@ mod tests {
     }
 
     #[test]
-    fn reports_removed_keys() {
+    fn reports_unknown_keys() {
         let t = toml::from_str("[performance]\nsimd_enabled=true\n[security]\nauth_tokn='x'\n").unwrap();
         assert_eq!(unknown_keys(&t), ["performance", "security.auth_tokn"]);
     }

@@ -1,7 +1,6 @@
 # Protocol, version 2
 
-Implemented in `src/transfer/`. Not compatible with version 1 (shift 0.1), which had no
-authentication.
+Implemented in `src/transfer/`.
 
 ## Connections
 
@@ -39,13 +38,16 @@ seconds.
 
 | Request | Reply |
 |---|---|
-| `PUSH` path, size u64, flags u8, blake3 [32] | `PUSH_SKIP`, or `PUSH_READY` transfer_id [16], has_partial u8 |
+| `PUSH` path, size u64, flags u8, blake3 [32], mtime u64, mode u16 | `PUSH_SKIP`, or `PUSH_READY` transfer_id [16], has_partial u8 |
 | `VERIFY` (start u64, end u64, blake3 [32])* | `VERIFY_RESULT` one byte per range |
 | `FINISH` blake3 [32] | `FINISH_OK` or `HASH_MISMATCH` |
-| `PULL` path, compress u8 | `PULL_INFO` transfer_id [16], size u64, mtime u64 |
+| `PULL` path, flags u8, size u64, blake3 [32] | `PULL_SKIP`, or `PULL_INFO` transfer_id [16], size u64, mtime u64, mode u16 |
 | `REQUEST` start u64, end u64 | `DATA`* covering the range in order |
 | `PULL_DONE` | `PULL_DONE` blake3 [32] |
 | `MANIFEST` (path, size u64, blake3 [32])* | `MANIFEST_RESULT` one byte per file |
+| `PUT` path, blake3 [32], mtime u64, mode u16, content | `PUT_OK` |
+| `GET` path | `GET_FILE` blake3 [32], mtime u64, mode u16, content; or `GET_TOO_LARGE` |
+| `LIST` path, recursive u8 | `LIST_ENTRIES` (path, is_dir u8, size u64)* repeatedly, then `LIST_END` skipped u64 |
 | `END` (data streams) | `END` once everything received is written (push only) |
 
 Any request may be answered with `ERROR` and a message. The server sends `KEEPALIVE` while it hashes.
@@ -53,6 +55,19 @@ Any request may be answered with `ERROR` and a message. The server sends `KEEPAL
 `DATA` is `flags u8 (1 = LZ4) | offset u64 | raw_len u32 | bytes`. It must lie entirely within the
 announced file (push) or the requested range (pull). A compressed chunk that inflates to anything
 but `raw_len` bytes is an error, and decompression stops as soon as it exceeds that.
+
+`PUSH` flag 1 asks the server to compare the hash with the file it has. `PULL` flag 1 allows
+compression; flag 2 says that size and hash describe the client's copy, for the same comparison.
+
+`mtime` is in nanoseconds since 1970, `mode` holds Unix permission bits, and 0 means unknown for
+both. The receiver drops write permission for group and others. Partial files are private to the
+receiving user.
+
+`PUT` and `GET` carry files of up to 512 KiB whole. The client sends up to 64 of them, or 1 MiB,
+before reading the replies, and does so on up to eight sessions at once.
+
+Names in `LIST_ENTRIES` are relative to the listed path. The client confines them to its destination
+directory by the same rules the server applies to requests.
 
 Files of up to 8 MiB, and everything with `--streams 1`, travel on the control stream itself.
 Otherwise data streams name the transfer by its random id and can be opened at any time while the

@@ -304,3 +304,120 @@ async fn errors_are_reported_cleanly() {
     assert!(e.to_string().contains("directory"), "{e}");
     c.push(&src, "dir/f", CHECK).await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn times_and_permissions_are_preserved() {
+    let s = TestServer::start(|_| {});
+    let local = tempfile::tempdir().unwrap();
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_234_567_890);
+    let mut c = s.client().await;
+    // Also with several ranges, where writes happen on other streams.
+    for (i, (size, _mode, _want)) in
+        [(5, 0o600, 0o600), (20 * MIB, 0o755, 0o755), (0, 0o444, 0o444), (1, 0o777, 0o755)].into_iter().enumerate()
+    {
+        let src = write(local.path(), &format!("src{i}"), &noise(size, 1));
+        std::fs::File::options().write(true).open(&src).unwrap().set_modified(time).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&src, std::os::unix::fs::PermissionsExt::from_mode(_mode)).unwrap();
+        let (up, down) = (s.root().join(format!("f{i}")), local.path().join(format!("down{i}")));
+        c.push(&src, &format!("f{i}"), CHECK).await.unwrap();
+        c.pull(&format!("f{i}"), &down).await.unwrap();
+        for p in [up, down] {
+            let meta = std::fs::metadata(&p).unwrap();
+            assert_eq!(meta.modified().unwrap(), time);
+            #[cfg(unix)]
+            assert_eq!(std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777, _want, "{p:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_directories_can_be_listed() {
+    let s = TestServer::start(|_| {});
+    let root = s.root();
+    write(&root, "a/b/c", b"123");
+    write(&root, "a/z", b"");
+    write(&root, "a/z.shift.part", b"unfinished");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/etc", root.join("a/link")).unwrap();
+    let mut c = s.client().await;
+    let show = |l: &shift::Listing| {
+        l.entries
+            .iter()
+            .map(|e| format!("{}{}:{}", e.path, if e.is_dir { "/" } else { "" }, e.size))
+            .collect::<Vec<_>>()
+    };
+    let l = c.list("a", true).await.unwrap();
+    assert_eq!(show(&l), ["b/:0", "b/c:3", "z:0"]);
+    assert_eq!(l.skipped, cfg!(unix) as u64);
+    assert_eq!(show(&c.list("a/", false).await.unwrap()), ["b/:0", "z:0"]);
+    assert_eq!(show(&c.list("", false).await.unwrap()), ["a/:0"]);
+    assert_eq!(show(&c.list("a/b/c", true).await.unwrap()), [":3"]);
+    assert!(c.list("missing", true).await.is_err());
+
+    // More entries than fit in one frame. The session is still usable after the refusal above.
+    for i in 0..3000 {
+        write(&root, &format!("many/{i:0>60}"), b"");
+    }
+    let l = c.list("many", true).await.unwrap();
+    assert_eq!(l.entries.len(), 3000);
+    assert!(l.entries.is_sorted_by(|a, b| a.path < b.path));
+}
+
+/// Many small files, with fewer sessions allowed than the client would like to use.
+#[tokio::test(flavor = "multi_thread")]
+async fn batches_survive_a_session_limit() {
+    use shift::batch::{run, Item};
+    // Sizes around the limits for inline files, and beyond the batch size together.
+    let size = |i: usize| [100, 0, 512 * 1024, 512 * 1024 + 1, 30_000][i % 5];
+    // With the check for unchanged files, or with compression, files are not sent inline.
+    for (limit, check, compress) in
+        [(1, false, false), (3, false, false), (100, false, false), (3, true, false), (3, false, true)]
+    {
+        let s = TestServer::start(|o| o.max_sessions_per_ip = limit);
+        let local = tempfile::tempdir().unwrap();
+        let push_opts = if check { CHECK } else { FORCE };
+        let items = |pull: bool| -> Vec<Item> {
+            (0..60usize)
+                .map(|i| {
+                    let (remote, name) = (format!("d/{i}"), format!("src/{i}"));
+                    if pull {
+                        let local = local.path().join(format!("down/{i}"));
+                        Item::Pull {
+                            remote,
+                            local,
+                            size: size(i) as u64,
+                            opts: shift::PullOptions { skip_unchanged: check },
+                        }
+                    } else {
+                        let local = write(local.path(), &name, &noise(size(i), i as u8));
+                        Item::Push { local, remote, size: size(i) as u64, opts: push_opts }
+                    }
+                })
+                .chain([if pull {
+                    let local = local.path().join("down/missing");
+                    Item::Pull { remote: "missing".into(), local, size: 1, opts: Default::default() }
+                } else {
+                    let local = local.path().join("missing");
+                    Item::Push { local, remote: "missing".into(), size: 1, opts: push_opts }
+                }])
+                .collect()
+        };
+        let opts = TransferOptions { compress, ..Default::default() };
+        let mut c = client(s.port, None, opts).await.unwrap();
+        let again = if check { TransferStatus::Skipped } else { TransferStatus::Completed };
+        for (pull, want) in [(false, TransferStatus::Completed), (true, TransferStatus::Completed), (true, again)] {
+            let (mut ok, mut failed) = (0, 0);
+            run(&mut c, items(pull), |_, r| match r {
+                Ok(r) if r.status == want => ok += 1,
+                Ok(r) => panic!("{r:?}"),
+                Err(_) => failed += 1,
+            })
+            .await;
+            assert_eq!((ok, failed), (60, 1), "limit {limit}, pull {pull}, {want:?}");
+        }
+        for i in 0..60 {
+            assert!(std::fs::read(local.path().join(format!("down/{i}"))).unwrap() == noise(size(i), i as u8));
+        }
+    }
+}

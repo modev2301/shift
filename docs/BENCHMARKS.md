@@ -70,6 +70,37 @@ The kernel used here lacks `tc netem`, so the link was emulated by
 [`scripts/wan_emulator.py`](../scripts/wan_emulator.py), which passes real packets between two
 network namespaces. Loss is random and independent for each packet, which is harsh on CUBIC.
 
+### Many small files
+
+1,000 files of 16 KiB in one directory, over the same link:
+
+```bash
+sudo python3 scripts/benchmark.py --files 1000 --file-kib 16 --runs 3 --delay-ms 20 --loss 0.001 --mbit 200
+```
+
+| Tool | Congestion control | MiB/s | seconds | runs |
+|---|---|---:|---:|---:|
+| shift (plaintext) | BBR | 14.0 | 1.11 | 3 |
+| shift --tls | BBR | 13.5 | 1.16 | 3 |
+| shift (plaintext) | CUBIC | 11.3 | 1.38 | 3 |
+| shift --tls | CUBIC | 9.5 | 1.65 | 3 |
+| rsync (ssh) | CUBIC | 3.0 | 5.20 | 3 |
+| rclone (sftp) | CUBIC | 0.2 | 88.16 | 1 |
+| scp | CUBIC | 0.1 | 169.96 | 1 |
+
+rclone ran with its default of four parallel transfers. More would help it.
+
+The same on loopback, with 5,000 files (`--files 5000`). Everything is in memory, which hides that
+shift, unlike the others, syncs every file to disk:
+
+| Tool | MiB/s | seconds | CPU s | peak RSS MiB |
+|---|---:|---:|---:|---:|
+| shift (plaintext) | 253.5 | 0.31 | 0.85 | 33 |
+| shift --tls | 231.4 | 0.34 | 0.82 | 36 |
+| scp | 25.2 | 3.10 | 2.85 | 17 |
+| rsync (ssh) | 146.2 | 0.53 | 0.74 | 17 |
+| rclone (sftp) | 9.7 | 8.01 | 25.82 | 55 |
+
 ## Why there is no QUIC
 
 A QUIC transport was tried and removed. All its streams share one congestion window, so with CUBIC

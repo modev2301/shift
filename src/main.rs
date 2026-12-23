@@ -1,38 +1,32 @@
 use clap::{Args, Parser, Subcommand};
-use shift::remote::{plan_uploads, RemotePath, Upload};
+use shift::batch::{self, Item};
+use shift::remote::{plan_downloads, plan_uploads, Download, RemotePath, Upload};
 use shift::transport::SocketBuffers;
 use shift::utils::{format_bytes, to_hex};
 use shift::{
-    Client, Config, ConnectOptions, ManifestEntry, PushOptions, Server, ServerOptions, ServerTrust, TransferOptions,
-    TransferReport, TransferStatus,
+    Client, Config, ConnectOptions, ManifestEntry, PullOptions, PushOptions, Server, ServerOptions, ServerTrust,
+    TransferOptions, TransferReport, TransferStatus,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
 /// Parallel, resumable, authenticated file transfer.
 ///
 /// Upload:    shift [OPTIONS] SOURCE... HOST[:PORT]:/PATH
-/// Download:  shift [OPTIONS] HOST[:PORT]:/PATH DEST
+/// Download:  shift [OPTIONS] HOST[:PORT]:/PATH... DEST
 #[derive(Parser)]
 #[command(name = "shift", version, verbatim_doc_comment, subcommand_negates_reqs = true)]
 struct Cli {
-    /// Send directories recursively. As with rsync, `dir/` sends the contents of dir
-    #[arg(short, long)]
+    /// Copy directories recursively. As with rsync, `dir/` means the contents of dir
+    #[arg(short, long, global = true)]
     recursive: bool,
 
-    /// Skip files the server already has. This is the default; see --force
-    #[arg(short = 'u', long)]
-    update: bool,
-
-    /// Send files even if the server already has them
-    #[arg(long, conflicts_with = "update")]
+    /// Transfer files even if the other side already has identical ones
+    #[arg(long)]
     force: bool,
-
-    /// Has no effect: TCP is the only transport. Accepted for compatibility with 0.1
-    #[arg(long, hide = true)]
-    tcp: bool,
 
     /// Number of parallel streams [default: automatic]
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..=256))]
@@ -43,7 +37,7 @@ struct Cli {
     stats: bool,
 
     /// Print one JSON object per file to stdout
-    #[arg(long)]
+    #[arg(long, global = true)]
     json: bool,
 
     /// Configuration file
@@ -71,11 +65,11 @@ struct TlsArgs {
     tls_dir: Option<PathBuf>,
 
     /// Encrypt, and accept only the server certificate with this SHA-256 fingerprint
-    #[arg(long, value_name = "FINGERPRINT", conflicts_with_all = ["tls", "tls_dir", "insecure"])]
+    #[arg(long, value_name = "FINGERPRINT", global = true, conflicts_with_all = ["tls", "tls_dir", "insecure"])]
     pin: Option<String>,
 
     /// Encrypt, but do not verify the server's certificate
-    #[arg(long, conflicts_with_all = ["tls", "tls_dir"])]
+    #[arg(long, global = true, conflicts_with_all = ["tls", "tls_dir"])]
     insecure: bool,
 }
 
@@ -113,6 +107,11 @@ enum Command {
         #[arg(long)]
         allow_default_token: bool,
     },
+    /// List files on a server
+    Ls {
+        #[arg(value_name = "HOST:/PATH")]
+        location: String,
+    },
     /// Generate a CA, a server and a client certificate for --tls
     TlsKeygen {
         #[arg(default_value = "./tls-certs")]
@@ -136,6 +135,7 @@ fn main() -> ExitCode {
     let result = match &cli.command {
         Some(Command::TlsKeygen { dir, sans, overwrite }) => keygen(dir, sans, *overwrite),
         Some(Command::Server { allow_default_token }) => run_server(&cli, *allow_default_token),
+        Some(Command::Ls { location }) => run_list(&cli, location),
         None => run_transfer(&cli),
     };
     match result {
@@ -189,18 +189,28 @@ fn run_server(cli: &Cli, allow_default_token: bool) -> Result<bool, Error> {
 fn run_transfer(cli: &Cli) -> Result<bool, Error> {
     let (dest, sources) = cli.paths.split_last().ok_or("a source and a destination are required")?;
     let remote_dest = RemotePath::parse(dest).transpose()?;
-    let remote_source = sources.iter().find_map(|s| RemotePath::parse(s)).transpose()?;
+    let remote_sources = sources.iter().filter_map(|s| RemotePath::parse(s)).collect::<Result<Vec<_>, _>>()?;
     let config = Config::load(&cli.config)?;
-    match (remote_source, remote_dest) {
-        (Some(_), Some(_)) => Err("cannot copy between two servers".into()),
-        (None, None) => Err("either the source or the destination must be remote (HOST:/PATH)".into()),
-        (Some(_), None) if sources.len() > 1 => Err("only one file can be downloaded at a time".into()),
-        (Some(source), None) => runtime()?.block_on(pull(cli, &config, source, dest)),
-        (None, Some(dest)) => {
+    match (remote_sources.len(), remote_dest) {
+        (1.., Some(_)) => Err("cannot copy between two servers".into()),
+        (0, None) => Err("either the source or the destination must be remote (HOST:/PATH)".into()),
+        (0, Some(dest)) => {
             let uploads = plan_uploads(sources, &dest, cli.recursive)?;
             runtime()?.block_on(push(cli, &config, dest, uploads))
         }
+        (n, None) => {
+            let first = &remote_sources[0];
+            if n != sources.len() || remote_sources.iter().any(|r| (&r.host, r.port) != (&first.host, first.port)) {
+                return Err("all sources must be on the same server".into());
+            }
+            runtime()?.block_on(pull(cli, &config, remote_sources, dest))
+        }
     }
+}
+
+fn run_list(cli: &Cli, location: &str) -> Result<bool, Error> {
+    let config = Config::load(&cli.config)?;
+    runtime()?.block_on(list(cli, &config, location))
 }
 
 fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
@@ -231,24 +241,178 @@ async fn connect(cli: &Cli, config: &Config, remote: &RemotePath) -> Result<Clie
     Ok(Client::connect(&remote.host, port, &connect, opts).await?)
 }
 
-async fn pull(cli: &Cli, config: &Config, source: RemotePath, dest: &str) -> Result<bool, Error> {
-    let name = source.path.rsplit('/').next().filter(|n| !n.is_empty()).ok_or("the remote path names no file")?;
-    let dest_path = PathBuf::from(dest);
-    let is_dir = dest.ends_with('/') || dest.ends_with(std::path::MAIN_SEPARATOR) || dest_path.is_dir();
-    let local = if is_dir { dest_path.join(name) } else { dest_path };
-    let mut client = connect(cli, config, &source).await?;
-    let result = client.pull(&source.path, &local).await;
+/// Outcome of a whole run.
+#[derive(Default)]
+struct Tally {
+    transferred: usize,
+    unchanged: usize,
+    failed: usize,
+    bytes: u64,
+}
+
+impl Tally {
+    fn total(&self) -> usize {
+        self.transferred + self.unchanged + self.failed
+    }
+
+    /// Print the outcome of one file and count it.
+    fn add(&mut self, cli: &Cli, file: &str, result: Result<TransferReport, shift::TransferError>) {
+        let r = result.unwrap_or_else(|e| TransferReport {
+            file: file.to_string(),
+            status: TransferStatus::Failed,
+            error: Some(e.to_string()),
+            ..Default::default()
+        });
+        self.bytes += r.bytes;
+        match r.status {
+            TransferStatus::Completed => self.transferred += 1,
+            TransferStatus::Skipped => self.unchanged += 1,
+            TransferStatus::Failed => self.failed += 1,
+        }
+        report(cli, &r);
+    }
+
+    /// Print a summary, and return whether everything succeeded.
+    fn finish(self, cli: &Cli, start: Instant) -> bool {
+        if !cli.json && self.total() > 1 {
+            let secs = start.elapsed().as_secs_f64();
+            eprintln!(
+                "{} transferred ({} in {secs:.1} s, {:.1} MiB/s), {} unchanged, {} failed",
+                self.transferred,
+                format_bytes(self.bytes),
+                self.bytes as f64 / (1024.0 * 1024.0) / secs.max(1e-9),
+                self.unchanged,
+                self.failed,
+            );
+        }
+        self.failed == 0
+    }
+}
+
+async fn list(cli: &Cli, config: &Config, location: &str) -> Result<bool, Error> {
+    let remote = RemotePath::parse(location).ok_or("ls needs a remote path (HOST:/PATH)")??;
+    let mut client = connect(cli, config, &remote).await?;
+    let listing = client.list(&remote.path, cli.recursive).await?;
     client.close();
-    Ok(report(cli, &source.path, result))
+    for e in &listing.entries {
+        if cli.json {
+            println!("{}", serde_json::json!({ "path": e.path, "dir": e.is_dir, "size": e.size }));
+        } else if e.is_dir {
+            println!("{:>12}  {}/", "-", printable(&e.path));
+        } else {
+            let name = if e.path.is_empty() { &remote.path } else { &e.path };
+            println!("{:>12}  {}", format_bytes(e.size), printable(name));
+        }
+    }
+    warn_skipped(listing.skipped);
+    Ok(true)
+}
+
+fn warn_skipped(n: u64) {
+    if n > 0 {
+        eprintln!("Note: {n} entries left out (symlinks, unreadable, or names that cannot be transferred).");
+    }
+}
+
+/// Names may come from the other side, so keep control characters away from the terminal.
+fn printable(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+}
+
+async fn pull(cli: &Cli, config: &Config, sources: Vec<RemotePath>, dest: &str) -> Result<bool, Error> {
+    let start = Instant::now();
+    let dest_path = PathBuf::from(dest);
+    let dest_is_dir = dest.ends_with('/') || dest.ends_with(std::path::MAIN_SEPARATOR) || dest_path.is_dir();
+    if sources.len() > 1 && !dest_is_dir {
+        return Err(format!("{dest}: not a directory; end it with '/' to create it").into());
+    }
+    let mut client = connect(cli, config, &sources[0]).await?;
+    let mut plan = Vec::new();
+    let mut skipped = 0;
+    for source in &sources {
+        let listing = if cli.recursive { Some(client.list(&source.path, true).await?) } else { None };
+        match listing {
+            // A path that turns out to be a file is handled like one without -r.
+            Some(l) if !matches!(&l.entries[..], [e] if e.path.is_empty()) => {
+                skipped += l.skipped;
+                std::fs::create_dir_all(&dest_path)?;
+                plan.extend(plan_downloads(source, &l.entries, &dest_path)?);
+            }
+            l => {
+                let name = source.path.rsplit('/').next().filter(|n| !n.is_empty());
+                let name = name.ok_or("the remote path is a directory (use -r)")?;
+                let local = if dest_is_dir { dest_path.join(name) } else { dest_path.clone() };
+                let size = l.map_or(u64::MAX, |l| l.entries[0].size);
+                plan.push(Download { remote: source.path.clone(), local, size });
+            }
+        }
+    }
+    warn_skipped(skipped);
+    let mut seen = std::collections::HashSet::new();
+    if let Some(d) = plan.iter().find(|d| !seen.insert(&d.local)) {
+        return Err(format!("several files would be written to {}", d.local.display()).into());
+    }
+    plan.sort_by_key(|d| std::cmp::Reverse(d.size));
+    let mut tally = Tally::default();
+    if !cli.force && plan.len() > 1 {
+        plan = without_unchanged(cli, &mut client, plan, &mut tally).await?;
+    }
+    let opts = PullOptions { skip_unchanged: !cli.force && plan.len() == 1 && tally.total() == 0 };
+    let items = plan.into_iter().map(|d| Item::Pull { remote: d.remote, local: d.local, size: d.size, opts });
+    batch::run(&mut client, items.collect(), |item, result| tally.add(cli, &item.name(), result)).await;
+    client.close();
+    Ok(tally.finish(cli, start))
+}
+
+/// Drop files whose local copy is identical, asking about all of them at once.
+async fn without_unchanged(
+    cli: &Cli,
+    client: &mut Client,
+    plan: Vec<Download>,
+    tally: &mut Tally,
+) -> Result<Vec<Download>, Error> {
+    let mut entries = Vec::new();
+    let mut candidates = Vec::new();
+    let mut needed = Vec::new();
+    for d in plan {
+        // Hashing the local file is pointless if the listing already shows a different size.
+        let same_size = std::fs::metadata(&d.local).is_ok_and(|m| m.is_file() && [m.len(), u64::MAX].contains(&d.size));
+        if !same_size {
+            needed.push(d);
+            continue;
+        }
+        let local = d.local.clone();
+        let (size, hash) = shift::file_io::blocking(move || shift::integrity::hash_file(&local)).await?;
+        entries.push(ManifestEntry { path: d.remote.clone(), size, hash });
+        candidates.push(d);
+    }
+    let have = client.check_manifest(&entries).await?;
+    for ((d, entry), have) in candidates.into_iter().zip(entries).zip(have) {
+        if have {
+            let skipped = TransferReport {
+                file: d.remote,
+                status: TransferStatus::Skipped,
+                file_size: entry.size,
+                transport: client.transport_name(),
+                ..Default::default()
+            };
+            tally.add(cli, "", Ok(skipped));
+        } else {
+            needed.push(d);
+        }
+    }
+    needed.sort_by_key(|d| std::cmp::Reverse(d.size));
+    Ok(needed)
 }
 
 async fn push(cli: &Cli, config: &Config, dest: RemotePath, mut uploads: Vec<Upload>) -> Result<bool, Error> {
     if uploads.is_empty() {
         return Err("no files to transfer".into());
     }
+    let start = Instant::now();
     let mut client = connect(cli, config, &dest).await?;
     let check = !cli.force;
-    let mut ok = true;
+    let mut tally = Tally::default();
     let mut hashes = std::collections::HashMap::new();
 
     // For several files, ask about all of them at once instead of one round trip each.
@@ -262,7 +426,7 @@ async fn push(cli: &Cli, config: &Config, dest: RemotePath, mut uploads: Vec<Upl
                     entries.push(ManifestEntry { path: u.remote.clone(), size, hash });
                     readable.push(u);
                 }
-                Err(e) => ok &= report(cli, &u.local.display().to_string(), Err(e)),
+                Err(e) => tally.add(cli, &u.local.display().to_string(), Err(e)),
             }
         }
         let have = client.check_manifest(&entries).await?;
@@ -277,7 +441,7 @@ async fn push(cli: &Cli, config: &Config, dest: RemotePath, mut uploads: Vec<Upl
                     transport: client.transport_name(),
                     ..Default::default()
                 };
-                report(cli, "", Ok(skipped));
+                tally.add(cli, "", Ok(skipped));
             } else {
                 hashes.insert(upload.remote.clone(), entry.hash);
                 uploads.push(upload);
@@ -285,35 +449,29 @@ async fn push(cli: &Cli, config: &Config, dest: RemotePath, mut uploads: Vec<Upl
         }
     }
 
-    for upload in &uploads {
-        let known_hash = hashes.get(&upload.remote).copied();
+    let items = uploads.into_iter().map(|u| {
+        let known_hash = hashes.get(&u.remote).copied();
         // The manifest has already established that these files are needed.
         let opts = PushOptions { skip_unchanged: check && known_hash.is_none(), known_hash };
-        let result = client.push(&upload.local, &upload.remote, opts).await;
-        ok &= report(cli, &upload.local.display().to_string(), result);
-    }
+        Item::Push { local: u.local, remote: u.remote, size: u.size, opts }
+    });
+    batch::run(&mut client, items.collect(), |item, result| tally.add(cli, &item.name(), result)).await;
     client.close();
-    Ok(ok)
+    Ok(tally.finish(cli, start))
 }
 
-/// Print the outcome of one file. Returns whether it succeeded.
-fn report(cli: &Cli, file: &str, result: Result<TransferReport, shift::TransferError>) -> bool {
-    let r = result.unwrap_or_else(|e| TransferReport {
-        file: file.to_string(),
-        status: TransferStatus::Failed,
-        error: Some(e.to_string()),
-        ..Default::default()
-    });
+fn report(cli: &Cli, r: &TransferReport) {
     if cli.json {
-        println!("{}", serde_json::to_string(&r).expect("report serialises"));
+        println!("{}", serde_json::to_string(r).expect("report serialises"));
     }
+    let file = printable(&r.file);
     match r.status {
-        TransferStatus::Failed => eprintln!("{}: FAILED: {}", r.file, r.error.as_deref().unwrap_or_default()),
+        TransferStatus::Failed => eprintln!("{}: FAILED: {}", file, r.error.as_deref().unwrap_or_default()),
         _ if cli.json => {}
-        TransferStatus::Skipped => eprintln!("{}: unchanged, skipped ({})", r.file, format_bytes(r.file_size)),
+        TransferStatus::Skipped => eprintln!("{}: unchanged, skipped ({})", file, format_bytes(r.file_size)),
         TransferStatus::Completed if cli.stats => eprintln!(
             "{}: {} in {} ms, {:.1} MiB/s, {}, streams {}->{} ({} replaced), rtt {:.2} ms, ranges {} ({} resumed)",
-            r.file,
+            file,
             format_bytes(r.bytes),
             r.duration_ms,
             r.throughput_mib_s,
@@ -325,7 +483,6 @@ fn report(cli: &Cli, file: &str, result: Result<TransferReport, shift::TransferE
             r.ranges_total,
             r.ranges_resumed,
         ),
-        TransferStatus::Completed => eprintln!("{}: done ({})", r.file, format_bytes(r.file_size)),
+        TransferStatus::Completed => eprintln!("{}: done ({})", file, format_bytes(r.file_size)),
     }
-    r.status != TransferStatus::Failed
 }

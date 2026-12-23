@@ -2,6 +2,7 @@
 
 pub mod coordinator;
 pub mod framing;
+pub mod inline;
 pub mod pull;
 pub mod push;
 pub mod receiver;

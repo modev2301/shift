@@ -58,10 +58,26 @@ pub mod frame {
     pub const REQUEST: u8 = 22;
     /// C->S: all ranges received. S->C: whole-file hash.
     pub const PULL_DONE: u8 = 23;
+    /// S->C: the client's copy is identical.
+    pub const PULL_SKIP: u8 = 24;
     /// C->S: which of these files are needed?
     pub const MANIFEST: u8 = 30;
     /// S->C: one byte per file, 1 = already have it.
     pub const MANIFEST_RESULT: u8 = 31;
+    /// C->S: a whole small file.
+    pub const PUT: u8 = 25;
+    pub const PUT_OK: u8 = 26;
+    /// C->S: request a whole small file.
+    pub const GET: u8 = 27;
+    pub const GET_FILE: u8 = 28;
+    /// S->C: use `PULL` for this one.
+    pub const GET_TOO_LARGE: u8 = 29;
+    /// C->S: list a directory.
+    pub const LIST: u8 = 32;
+    /// S->C: some of the entries.
+    pub const LIST_ENTRIES: u8 = 33;
+    /// S->C: listing complete; number of entries left out.
+    pub const LIST_END: u8 = 34;
     /// File data, either direction.
     pub const DATA: u8 = 40;
     /// C->S: no more ranges on this data stream. Echoed once everything is written.
@@ -198,6 +214,28 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, ty: u8, payload: &[u8
         w.flush().await.map_err(net)
     })
     .await
+}
+
+/// Add a frame to `buf`, to send several at once with [`write_all_timed`].
+pub fn append_frame(buf: &mut Vec<u8>, ty: u8, payload: &[u8]) -> Result<(), TransferError> {
+    if payload.len() > MAX_CONTROL_FRAME {
+        return Err(proto("control message too large"));
+    }
+    buf.push(ty);
+    buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    buf.extend_from_slice(payload);
+    Ok(())
+}
+
+/// Write everything. The timeout applies to each write, so slow links are fine.
+pub async fn write_all_timed<W: AsyncWrite + Unpin>(w: &mut W, mut buf: &[u8]) -> Result<(), TransferError> {
+    while !buf.is_empty() {
+        match timed(async { w.write(buf).await.map_err(net) }).await? {
+            0 => return Err(TransferError::NetworkError("connection closed".into())),
+            n => buf = &buf[n..],
+        }
+    }
+    timed(async { w.flush().await.map_err(net) }).await
 }
 
 /// Read a frame header, or `None` if the peer closed the stream between frames.

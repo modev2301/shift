@@ -2,7 +2,10 @@
 
 use crate::error::TransferError;
 use crate::integrity::Hash;
-use crate::transfer::framing::{frame, proto, read_reply, write_frame, BoxStream, Encoder, Role, MAX_CONTROL_FRAME};
+use crate::paths::MAX_PATH_LEN;
+use crate::transfer::framing::{
+    frame, proto, read_reply, write_frame, BoxStream, Decoder, Encoder, Role, MAX_CONTROL_FRAME,
+};
 use crate::transport::{ConnectOptions, Connector};
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,6 +26,29 @@ pub struct ManifestEntry {
     pub path: String,
     pub size: u64,
     pub hash: Hash,
+}
+
+/// One entry of a remote directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListEntry {
+    /// Relative to the listed directory, `/`-separated. Empty if the listed path is itself a file.
+    /// Chosen by the server: resolve it with [`crate::paths::resolve_under_root`] before use.
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct Listing {
+    pub entries: Vec<ListEntry>,
+    /// Symlinks, unreadable directories, and names that cannot be transferred.
+    pub skipped: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PullOptions {
+    /// Skip the transfer if the local file already has identical content.
+    pub skip_unchanged: bool,
 }
 
 pub struct Client {
@@ -47,6 +73,47 @@ impl Client {
 
     pub fn transport_name(&self) -> &'static str {
         self.connector.transport_name()
+    }
+
+    /// Another session to the same server, connected on first use.
+    pub(crate) fn sibling(&self) -> Self {
+        let opts = TransferOptions { show_progress: false, ..self.opts.clone() };
+        Self { connector: self.connector.clone(), opts, rtt: self.rtt, control: None }
+    }
+
+    /// List a directory of the server, or a single file. Symlinks are left out.
+    pub async fn list(&mut self, path: &str, recursive: bool) -> Result<Listing, TransferError> {
+        if path.len() > MAX_PATH_LEN {
+            return Err(TransferError::PathDenied("path too long".into()));
+        }
+        let mut control = self.acquire().await?;
+        write_frame(&mut control, frame::LIST, &Encoder::default().str(path).u8(recursive as u8).0).await?;
+        let mut out = Listing::default();
+        loop {
+            match read_reply(&mut control).await {
+                Ok((frame::LIST_ENTRIES, p)) => {
+                    let mut d = Decoder(&p);
+                    while !d.is_empty() {
+                        out.entries.push(ListEntry {
+                            path: d.str()?.to_string(),
+                            is_dir: d.u8()? == 1,
+                            size: d.u64()?,
+                        });
+                    }
+                }
+                Ok((frame::LIST_END, p)) => {
+                    out.skipped = Decoder(&p).u64()?;
+                    self.release(control);
+                    return Ok(out);
+                }
+                Ok(_) => return Err(proto("unexpected reply to LIST")),
+                Err(e @ TransferError::RemoteError(_)) => {
+                    self.release(control);
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// Take the control stream. Callers give it back with [`release`](Self::release) only when the
